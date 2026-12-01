@@ -1,6 +1,7 @@
 #ifndef I2C_H
 #define I2C_H
 #include "stm32f4xx.h"
+#include <stdbool.h>
 
 // Описание ошибок шины по возвращаемому значению status
 typedef enum {
@@ -28,7 +29,7 @@ typedef enum {
 } while(0)
 
 // Настройка пинов
-void GPIO_init_I2C_pin(GPIO_TypeDef *GPIOx, uint8_t pin);
+bool GPIO_init_I2Cx_pin(GPIO_TypeDef *GPIOx, uint8_t pin);
 
 //Настройка I2Cx
 void I2Cx_init(I2C_TypeDef *I2Cx);

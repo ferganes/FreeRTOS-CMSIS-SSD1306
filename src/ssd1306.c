@@ -34,7 +34,7 @@ const uint8_t Display_InitSequence[] = {
     0xAF        //Включить дисплей
 };
 
-void Display_Init(void){
+void SSD1306_Init(void){
 
     uint8_t arr_len = sizeof(Display_InitSequence) / sizeof(Display_InitSequence[0]);
 

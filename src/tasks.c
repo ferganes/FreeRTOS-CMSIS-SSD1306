@@ -11,16 +11,62 @@
 #include "tasks.h"
 #include "framebuffer.h"
 #include "I2C.h"
+#include "hc_sr04.h"
+#include "gpio.h" 
+
+#define MEDIAN_WINDOW_SIZE 5U // количество измерений для расчета медианного значения
 
 TaskHandle_t HeartBeatHandle = NULL;
 TaskHandle_t DisplayUpdateTaskHandle = NULL;
-TaskHandle_t TempTaskHandle = NULL;
-TaskHandle_t HumTaskHandle = NULL;
+TaskHandle_t HC_SR04_Task = NULL;
+
+// вывод частоты МК на дисплей
+TaskHandle_t SysInfoTaskHandle = NULL;
 
 QueueHandle_t DisplayQueueHandle = NULL;
 QueueHandle_t I2C_ErrorQueueHandle = NULL;
 
 SemaphoreHandle_t I2C1_MutexHandle = NULL;
+
+
+// Медианный фильтр на 5 элемента (убирает одиночные скачки на 2м+)
+static uint32_t MedianFilter(uint32_t new_val){
+
+    static uint32_t buf[MEDIAN_WINDOW_SIZE] = {0};
+    static uint8_t idx = 0;
+    static uint8_t count = 0;
+
+    // Записываем новое значение в кольцевой буфер
+    buf[idx] = new_val;
+    idx = (idx + 1U) % MEDIAN_WINDOW_SIZE;
+    if (count < MEDIAN_WINDOW_SIZE){
+        count++;
+    }
+
+    // Копируем во временный массив для сортировки
+    uint32_t sorted[MEDIAN_WINDOW_SIZE];
+
+    for (uint8_t i = 0; i < count; i++){
+        sorted[i] = buf[i];
+    }
+
+    // Сортировка вставками
+    for (uint8_t i = 1; i < count; i++){
+
+        uint32_t key = sorted[i];
+        int8_t j = i - 1;
+        while (j >= 0 && sorted[j] > key) {
+            sorted[j + 1] = sorted[j];
+            j--;
+        }
+        sorted[j + 1] = key;
+    }
+
+    // Возвращаем центральный элемент отсортированного массива
+    return sorted[count / 2U];
+}
+
+
 
 void Tasks_Create(void){
 
@@ -32,21 +78,21 @@ void Tasks_Create(void){
 
     I2C1_MutexHandle = xSemaphoreCreateMutex();
 
-    xTaskCreate(HeartBeatTask, "HeartBeatTask", 128, NULL,
+    xTaskCreate(vHeartBeatTask, "HeartBeatTask", 128, NULL,
                 tskIDLE_PRIORITY + 1, &HeartBeatHandle);
 
     xTaskCreate(vDisplayUpdateTask, "DisplayUpdateTask", 128, NULL,
                 tskIDLE_PRIORITY + 1, &DisplayUpdateTaskHandle);
     
-    xTaskCreate(vTempTask, "TempTask", 256, NULL,
-            tskIDLE_PRIORITY + 2, &TempTaskHandle);
+    xTaskCreate(vHC_SR04_Task, "HC_SR04_Task", 512, NULL,
+            tskIDLE_PRIORITY + 2, &HC_SR04_Task);
 
-    xTaskCreate(vHumTask, "HumTask", 256, NULL,
-        tskIDLE_PRIORITY + 2, &HumTaskHandle);
+    xTaskCreate(vSysInfoTask, "SysInfoTask", 256, NULL,
+        tskIDLE_PRIORITY + 1, &SysInfoTaskHandle);
 }
 
 // Таска HeartBeat паттерна контроля работы МК и состояния шины I2C
-void HeartBeatTask(void *argument){
+void vHeartBeatTask(void *argument){
     
     i2c_status_t error_code = I2C_OK;
 
@@ -163,28 +209,79 @@ void vDisplayUpdateTask(void *argument){
     }
 }
 
-// Заглушка произвольного девайса
-void vTempTask(void *argument) {
-
+// Таска опроса ультразвукового дальномера HC-SR04 (PA0 -> Trig, PA1 -> Echo)
+void vHC_SR04_Task(void *argument) {
+ 
     display_msg_t msg = { .x = 0, .page = 2 };
-    int temp = 29;
+    display_msg_t t = { .x = 0, .page = 4 };
+
+    uint32_t dist_mm = 0;
+
+    vTaskDelay(pdMS_TO_TICKS(100));
 
     while (1) {
-        snprintf(msg.text, sizeof(msg.text), "Temp: %d C   ", temp);
+
+        hc_sr04_status_t status = HC_SR04_MeasureMM(&dist_mm);
+
+        if (status == HC_SR04_OK) {
+
+            uint32_t filtered_mm = MedianFilter(dist_mm);
+            snprintf(msg.text, sizeof(msg.text), "Dist: %4lu mm       ", filtered_mm);
+
+
+            if (filtered_mm > 350 && filtered_mm < 1300){
+
+                GPIO_SetPin(GPIOB, 5);                
+                snprintf(t.text, sizeof(t.text), "Start");
+
+            } else {
+                GPIO_ResetPin(GPIOB, 5);
+            }           
+
+
+        } else if (status == HC_SR04_ERR_OUT_OF_RANGE) {
+            snprintf(msg.text, sizeof(msg.text), "Dist: Out of range  ");
+            GPIO_ResetPin(GPIOB, 5);
+            snprintf(t.text, sizeof(t.text), "                    ");
+
+        } else {
+            snprintf(msg.text, sizeof(msg.text), "HC-SR04: Timeout    ");
+            GPIO_ResetPin(GPIOB, 5);
+            snprintf(t.text, sizeof(t.text), "                    ");
+        }
+
         xQueueSend(DisplayQueueHandle, &msg, portMAX_DELAY);
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        xQueueSend(DisplayQueueHandle, &t, portMAX_DELAY);
+        
+        // Пауза между замерами для затухания эха
+        vTaskDelay(pdMS_TO_TICKS(75));
     }
 }
 
-// Заглушка произвольного девайса
-void vHumTask(void *argument) {
+// Выводит частоту системы и шины на дисплей
+void vSysInfoTask(void *argument){
 
     display_msg_t msg = { .x = 0, .page = 0 };
-    int hum = 52;
 
-    while (1) {        
-        snprintf(msg.text, sizeof(msg.text), "Hum: %d prc   ", hum);
+    // Пересчитываем частоту ядра из регистров RCC
+    SystemCoreClockUpdate();
+
+    uint32_t sys_mhz = SystemCoreClock / 1000000U;
+
+    // Вычисляем частоту шины APB1
+    uint32_t ppre1 = (RCC->CFGR & RCC_CFGR_PPRE1) >> RCC_CFGR_PPRE1_Pos;
+    uint32_t apb1_clk = SystemCoreClock;
+
+    if (ppre1 >= 4U) {
+        apb1_clk = SystemCoreClock >> (ppre1 - 3U);
+    }
+    uint32_t apb1_mhz = apb1_clk / 1000000U;
+
+    while (1) {
+        snprintf(msg.text, sizeof(msg.text), "SYS:%luM APB1:%luM ", sys_mhz, apb1_mhz);
         xQueueSend(DisplayQueueHandle, &msg, portMAX_DELAY);
-        vTaskDelay(pdMS_TO_TICKS(1000));
+
+        // Частота статична, достаточно обновлять раз в 5 секунд
+        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }

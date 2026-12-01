@@ -7,8 +7,13 @@
 extern TaskHandle_t HeartBeatHandle;
 extern TaskHandle_t DisplayUpdateTaskHandle;
 
+extern TaskHandle_t HC_SR04_TaskHandle;
+
 extern QueueHandle_t DisplayQueueHandle;
 extern QueueHandle_t I2C_ErrorQueueHandle;
+
+// вывод частоты МК на дисплей
+extern TaskHandle_t SysInfoTaskHandle;
 
 typedef struct {
     uint8_t x;          // Позиция по горизонтали (0..127)
@@ -18,11 +23,13 @@ typedef struct {
 
 
 void Tasks_Create(void);
-void HeartBeatTask(void *argument);
+void vHeartBeatTask(void *argument);
 void vDisplayUpdateTask(void *argument);
 
-void vTempTask(void *argument);
-void vHumTask(void *argument);
+void vHC_SR04_Task(void *argument);
+
+// вывод частоты МК на дисплей
+void vSysInfoTask(void *argument);
 
 
 #endif
