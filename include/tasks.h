@@ -28,6 +28,8 @@ void vDisplayUpdateTask(void *argument);
 
 void vHC_SR04_Task(void *argument);
 
+void vActuatorTask(void *argument);
+
 // вывод частоты МК на дисплей
 void vSysInfoTask(void *argument);
 

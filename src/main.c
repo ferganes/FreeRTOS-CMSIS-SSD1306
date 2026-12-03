@@ -73,10 +73,7 @@ int main(void) {
 
     // Дисплей
     SSD1306_Init();
-
-    // Ультразвуковой датчик
-    HC_SR04_Init();
-    
+   
     Tasks_Create();
 
     // Запуск планировщика FreeRTOS

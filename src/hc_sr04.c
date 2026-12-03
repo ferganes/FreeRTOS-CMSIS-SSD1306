@@ -1,156 +1,177 @@
 #include "hc_sr04.h"
-#include "stm32f4xx.h"
-#include "FreeRTOS.h"
-#include "task.h"
 #include "gpio.h"
 
-// Настройки пинов подключения
-#define TRIG_PORT                   GPIOA
-#define TRIG_PIN                    0U
-#define ECHO_PORT                   GPIOA
-#define ECHO_PIN                    1U
-#define ECHO_TIM_AF                 1U      // AF1 для TIM2_CH2 на пине PA1
+#include <stddef.h>
 
-// Параметры таймера и прерываний
-#define TIM2_TARGET_FREQ_HZ         1000000U    // 1 МГц -> 1 тик = 1 мкс
-#define TIM2_MAX_ARR                0xFFFFFFFFU // 32-битный счетчик без переполнения
-#define TIM2_IC_FILTER_8_SAMPLES    3U          // Цифровой фильтр ICxF = 0011 (8 тактов)
-#define TIM2_IRQ_PRIORITY           6U          // Ниже configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY (5)
+// Параметры конфигурации аппаратного таймера
+#define TIM_TARGET_FREQ_HZ          1000000U    // Целевая частота счета: 1 МГц (1 тик = 1 мкс)
+#define TIM_MAX_ARR                 UINT32_MAX  // Максимальный период автоперезагрузки счетчика
+#define TIM_IC_FILTER_8_SAMPLES     3U          // Цифровой фильтр входа захвата ICxF = 0011 (8 тактов)
+#define TIM_IRQ_PRIORITY            6U          // Приоритет прерывания NVIC (ниже порога FreeRTOS syscall)
 
 // Паспортные константы датчика HC-SR04
-#define HC_SR04_TRIG_PULSE_US       12U     // Импульс запуска (по даташиту >= 10 мкс), выбрано 12 мкс
-#define HC_SR04_ECHO_TIMEOUT_MS     100U    // Таймаут ожидания ответа от датчика
-#define HC_SR04_MIN_DIST_MM         20U     // Минимальная дистанция (2 см)
-#define HC_SR04_MAX_DIST_MM         4000U   // Максимальная дистанция 4м (4000 мм)
-#define SOUND_SPEED_DIVISOR         58U     // Коэффициент перевода мкс в см (туда-обратно)
-#define CM_TO_MM_MULTIPLIER         10U     // Перевод сантиметров в миллиметры
+#define HC_SR04_TRIG_PULSE_MCS      12U         // Длительность стартового импульса Trig (по даташиту >= 10 мкс)
 
+/**
+ * @brief Настройка таймера в режим PWM Input для захвата длительности импульса Echo.
+ * @note  Один канал таймера настраивается на прямой вход (передний фронт),
+ *        соседний канал — на перекрестный вход (задний фронт + генерация прерывания).
+ */
+static void TIM_Capture_Init(HC_SR04_t *dev) {
 
-static volatile TaskHandle_t waiting_task_handle = NULL;
-static volatile uint32_t echo_pulse_us = 0;
+    TIM_TypeDef *tim = dev->cfg.tim;
+  
+    // Останавливаем таймер и настраиваем базовый счетчик (1 тик = 1 мкс)
+    tim->CR1 &= ~TIM_CR1_CEN;
+    tim->PSC = (dev->cfg.tim_clk_hz / TIM_TARGET_FREQ_HZ) - 1U;
+    tim->ARR = TIM_MAX_ARR;
+    tim->EGR = TIM_EGR_UG;
+    tim->SR = 0;
 
-static void TIM2_Capture_Init(void){
+    // Отключаем каналы захвата и сбрасываем полярность перед реконфигурацией
+    tim->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC2E | TIM_CCER_CC1P | TIM_CCER_CC1NP | TIM_CCER_CC2P | TIM_CCER_CC2NP);
+    tim->CCMR1 &= ~(TIM_CCMR1_CC1S | TIM_CCMR1_IC1F | TIM_CCMR1_CC2S | TIM_CCMR1_IC2F);
+    tim->SR = ~(TIM_SR_CC1IF | TIM_SR_CC2IF | TIM_SR_CC1OF | TIM_SR_CC2OF);
 
-    // Расчет частоты таймера TIM2 на шине APB1 (с учетом аппаратного удвоителя при PPRE1 >= 4)
-    uint32_t ppre1 = (RCC->CFGR & RCC_CFGR_PPRE1) >> RCC_CFGR_PPRE1_Pos;
-    uint32_t tim2_clk = (ppre1 >= 4U) ? ((SystemCoreClock >> (ppre1 - 3U)) * 2U) : SystemCoreClock;
+    if (dev->cfg.echo_tim_ch == HC_SR04_TIM_CH1) {
+        // Вход TI1: Канал 1 — прямой (передний фронт), Канал 2 — перекрестный (задний фронт)
+        tim->CCMR1 |= TIM_CCMR1_CC1S_0 | (TIM_IC_FILTER_8_SAMPLES << TIM_CCMR1_IC1F_Pos)
 
-    TIM2->CR1 &= ~TIM_CR1_CEN;
-    TIM2->PSC = (tim2_clk / TIM2_TARGET_FREQ_HZ) - 1U;
-    TIM2->ARR = TIM2_MAX_ARR;
-    TIM2->EGR = TIM_EGR_UG;
-    TIM2->SR = 0;
+                   |  TIM_CCMR1_CC2S_1 | (TIM_IC_FILTER_8_SAMPLES << TIM_CCMR1_IC2F_Pos);
 
-    // Отключаем каналы перед настройкой маршрутизации входов
-    TIM2->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC2E | TIM_CCER_CC1P | TIM_CCER_CC1NP | TIM_CCER_CC2P | TIM_CCER_CC2NP);
+        tim->CCER |= TIM_CCER_CC2P | TIM_CCER_CC1E | TIM_CCER_CC2E;
+        tim->DIER |= TIM_DIER_CC2IE;
+    } else {
+        // Вход TI2: Канал 2 — прямой (передний фронт), Канал 1 — перекрестный (задний фронт)
+        tim->CCMR1 |= TIM_CCMR1_CC2S_0 | (TIM_IC_FILTER_8_SAMPLES << TIM_CCMR1_IC2F_Pos)
 
-    // Канал 2: прямой вход от TI2 (CC2S = 01) -> захват переднего фронта
-    // Канал 1: перекрестный вход от TI2 (CC1S = 10) -> захват заднего фронта
-    TIM2->CCMR1 = (TIM2->CCMR1 & ~(TIM_CCMR1_CC1S | TIM_CCMR1_IC1F | TIM_CCMR1_CC2S | TIM_CCMR1_IC2F))
+                   |  TIM_CCMR1_CC1S_1 | (TIM_IC_FILTER_8_SAMPLES << TIM_CCMR1_IC1F_Pos);
 
-                | TIM_CCMR1_CC2S_0 | (TIM2_IC_FILTER_8_SAMPLES << TIM_CCMR1_IC2F_Pos)
-                | TIM_CCMR1_CC1S_1 | (TIM2_IC_FILTER_8_SAMPLES << TIM_CCMR1_IC1F_Pos);
+        tim->CCER |= TIM_CCER_CC1P | TIM_CCER_CC1E | TIM_CCER_CC2E;
+        tim->DIER |= TIM_DIER_CC1IE;
+    }
 
-    // Канал 2 — передний фронт (CC2P = 0), Канал 1 — задний фронт (CC1P = 1)
-    TIM2->CCER |= TIM_CCER_CC1P | TIM_CCER_CC1E | TIM_CCER_CC2E;
+    // Настраиваем вектор прерывания в NVIC и запускаем счетчик
+    NVIC_SetPriority(dev->cfg.irqn, TIM_IRQ_PRIORITY);
+    NVIC_EnableIRQ(dev->cfg.irqn);
 
-    // Прерывание разрешаем только по заднему фронту (Канал 1)
-    TIM2->SR = ~(TIM_SR_CC1IF | TIM_SR_CC2IF | TIM_SR_CC1OF | TIM_SR_CC2OF);
-    TIM2->DIER |= TIM_DIER_CC1IE;
-
-    NVIC_SetPriority(TIM2_IRQn, TIM2_IRQ_PRIORITY);
-    NVIC_EnableIRQ(TIM2_IRQn);
-
-    TIM2->CR1 |= TIM_CR1_CEN;
+    tim->CR1 |= TIM_CR1_CEN;
 }
 
-void HC_SR04_Init(void){
+/**
+ * @brief Инициализация GPIO и таймера для конкретного экземпляра датчика HC-SR04.
+ */
+void HC_SR04_Init(HC_SR04_t *dev, const HC_SR04_Config_t *cfg) {
 
-    // PA0 (Trig) -> Output Push-Pull
+    if (dev == NULL || cfg == NULL) return;
+
+    // Сохраняем конфигурацию и сбрасываем начальное состояние
+    dev->cfg = *cfg;
+    const HC_SR04_Config_t *c = &dev->cfg;    
+
+    dev->is_busy = false; 
+    dev->last_measurement = 0;
+    
+    // Настройка вывода Trig (цифровой выход Push-Pull)
     GPIO_PinInit_t trig_cfg = { 
-        TRIG_PORT, 
-        TRIG_PIN, 
+        c->trig_port,
+        c->trig_pin,
         GPIO_MODE_OUTPUT, 
         GPIO_OTYPE_PP, 
         GPIO_SPEED_VERY_HIGH, 
         GPIO_PUPD_NONE,
-        0
+        0U
     };
-
     GPIO_PinInit(&trig_cfg);
-    GPIO_ResetPin(TRIG_PORT, TRIG_PIN);
-
-    // PA1 (Echo) -> AF1 (TIM2_CH2) с подтяжкой к земле от наводок
-    GPIO_PinInit_t echo_cfg = { 
-        ECHO_PORT, 
-        ECHO_PIN, 
+    GPIO_ResetPin(c->trig_port, c->trig_pin);
+ 
+    // Настройка вывода Echo (альтернативная функция таймера с подтяжкой к земле)
+    GPIO_PinInit_t echo_cfg = {
+        c->echo_port,
+        c->echo_pin, 
         GPIO_MODE_AF, 
         GPIO_OTYPE_PP, 
         GPIO_SPEED_LOW, 
         GPIO_PUPD_DOWN, 
-        ECHO_TIM_AF
+        c->echo_tim_af
     };
-    
     GPIO_PinInit(&echo_cfg);
 
-    TIM2_Capture_Init();
+    // Инициализация аппаратного захвата таймера
+    TIM_Capture_Init(dev);
 }
 
-hc_sr04_status_t HC_SR04_MeasureMM(uint32_t *distance_mm){
+/**
+ * @brief Формирование стартового импульса Trig (12 мкс) для запуска замера.
+ */
+void HC_SR04_Trigger(HC_SR04_t *dev) {
 
-    if (distance_mm == NULL) {
-        return HC_SR04_ERR_TIMEOUT;
-    }
+    if (dev == NULL || dev->is_busy) return;
 
-    // Проверка на «зависший» в единице сигнал Echo от предыдущего потерянного эха
-    if (ECHO_PORT->IDR & (1U << ECHO_PIN)) {
-        return HC_SR04_ERR_OUT_OF_RANGE;
-    }
+    const HC_SR04_Config_t *c = &dev->cfg;
+    TIM_TypeDef *tim = c->tim;
 
-    // Сброс флагов захвата перед новым измерением
-    TIM2->SR = ~(TIM_SR_CC1IF | TIM_SR_CC2IF | TIM_SR_CC1OF | TIM_SR_CC2OF);
-
-    waiting_task_handle = xTaskGetCurrentTaskHandle();
-    xTaskNotifyStateClear(NULL);
-
-    // Формирование стартового импульса Trig
-    GPIO_SetPin(TRIG_PORT, TRIG_PIN);
-    uint32_t start_us = TIM2->CNT;
-    while ((TIM2->CNT - start_us) < HC_SR04_TRIG_PULSE_US) {}
-    GPIO_ResetPin(TRIG_PORT, TRIG_PIN);
-
-    // Перевод задачи в сон до прихода заднего фронта Echo
-    uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(HC_SR04_ECHO_TIMEOUT_MS));
-    waiting_task_handle = NULL;
-
-    if (notified == 0) {
-        return HC_SR04_ERR_TIMEOUT;
-    }
-
-    uint32_t dist = (echo_pulse_us * CM_TO_MM_MULTIPLIER) / SOUND_SPEED_DIVISOR;
-    if (dist < HC_SR04_MIN_DIST_MM || dist > HC_SR04_MAX_DIST_MM) {
-        return HC_SR04_ERR_OUT_OF_RANGE;
-    }
-
-    *distance_mm = dist;
-    return HC_SR04_OK;
-}
-
-void TIM2_IRQHandler(void){
-
-    if (TIM2->SR & TIM_SR_CC1IF){
-
-        uint32_t falling_edge = TIM2->CCR1; // Сбрасывает CC1IF
-        uint32_t rising_edge  = TIM2->CCR2; // Сбрасывает CC2IF
-
-        echo_pulse_us = falling_edge - rising_edge;
-
-        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-
-        if (waiting_task_handle != NULL){
-            vTaskNotifyGiveFromISR(waiting_task_handle, &xHigherPriorityTaskWoken);
+    // Если линия Echo зависла в '1', принудительно вызываем прерывание захвата для обработки ошибки
+    if (c->echo_port->IDR & (1U << c->echo_pin)) {        
+        if (c->echo_tim_ch == HC_SR04_TIM_CH1) {
+            tim->EGR = TIM_EGR_CC2G;        
+        } else {
+            tim->EGR = TIM_EGR_CC1G;
         }
+        return;
+    }
 
-        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    // Очищаем старые флаги захвата и помечаем датчик как занятый
+    tim->SR = ~(TIM_SR_CC1IF | TIM_SR_CC2IF | TIM_SR_CC1OF | TIM_SR_CC2OF);
+    dev->is_busy = true;
+
+    // Формируем импульс длительностью 12 мкс по счетчику таймера
+    GPIO_SetPin(c->trig_port, c->trig_pin);
+
+    uint32_t start_us = tim->CNT;
+    while ((tim->CNT - start_us) < HC_SR04_TRIG_PULSE_MCS) {}
+    
+    GPIO_ResetPin(c->trig_port, c->trig_pin);
+}
+
+/**
+ * @brief Обработка прерывания по заднему фронту Echo и расчет длительности импульса.
+ */
+void HC_SR04_IRQHandler(HC_SR04_t *dev) {
+
+    if (dev == NULL) return;
+
+    const HC_SR04_Config_t *c = &dev->cfg;
+    TIM_TypeDef *tim = c->tim;
+
+    uint32_t rising_edge  = 0;
+    uint32_t falling_edge = 0;
+    bool captured = false;
+
+    // Вычитываем метки времени переднего и заднего фронтов в зависимости от выбранного канала
+    if (c->echo_tim_ch == HC_SR04_TIM_CH1) {
+        if (tim->SR & TIM_SR_CC2IF) {
+            rising_edge  = tim->CCR1;
+            falling_edge = tim->CCR2; // Чтение CCR2 сбрасывает флаг CC2IF
+            captured = true;
+        }
+    } else {
+        if (tim->SR & TIM_SR_CC1IF) {
+            rising_edge  = tim->CCR2;
+            falling_edge = tim->CCR1; // Чтение CCR1 сбрасывает флаг CC1IF
+            captured = true;
+        }
+    }
+
+    if (captured) {
+        // Если после захвата Echo всё ещё в '1' (программный триггер ошибки), фиксируем Out of range
+        uint32_t pulse_mcs = (c->echo_port->IDR & (1U << c->echo_pin))
+                            ? HC_SR04_EVENT_OUT_OF_RANGE
+                            : (falling_edge - rising_edge);
+
+        dev->last_measurement = pulse_mcs;
+        dev->is_busy = false;
+
+        HC_SR04_MeasureCallback(dev, pulse_mcs);
     }
 }
