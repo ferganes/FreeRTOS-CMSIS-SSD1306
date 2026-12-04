@@ -25,15 +25,6 @@
 #define TRIGGER_ZONE_MIN_MM         350U    // Нижняя граница диапазона измеряемого расстояния (мм)
 #define TRIGGER_ZONE_MAX_MM         600U    // Верхняя граница зоны диапазона измеряемого расстояния (мм)
 
-// Настройки пинов подключения
-#define TRIG_PORT                   GPIOA
-#define ECHO_PORT                   GPIOA
-#define TRIG_PIN                    0U
-#define ECHO_PIN                    1U
-#define ECHO_TIM_AF                 1U      // AF1 для TIM2_CH2 на пине PA1
-
-// Параметры таймера и прерываний
-#define APB1_TIM_CLK_HZ             84000000U
 
 TaskHandle_t HeartBeatHandle         = NULL;
 TaskHandle_t DisplayUpdateTaskHandle = NULL;
@@ -49,23 +40,7 @@ SemaphoreHandle_t I2C1_MutexHandle   = NULL;
 
 static TimerHandle_t TriggerTimerHandle = NULL;
 
-static const HC_SR04_Config_t us_lidar_cfg = {
-    .trig_port = TRIG_PORT,
-    .echo_port = ECHO_PORT,   
-    .trig_pin = TRIG_PIN,
-    .echo_pin = ECHO_PIN,
-    .echo_tim_af = ECHO_TIM_AF,
-    .echo_tim_ch = HC_SR04_TIM_CH2,
-    .tim = TIM2,
-    .tim_clk_hz = APB1_TIM_CLK_HZ,
-    .irqn = TIM2_IRQn 
-};
 
-static HC_SR04_t us_lidar;
-
-void TIM2_IRQHandler(void) {
-    HC_SR04_IRQHandler(&us_lidar);
-}
 
 // Колбэк драйвера HC-SR04, вызывается из прерывания TIM2
 void HC_SR04_MeasureCallback(HC_SR04_t *dev, uint32_t pulse_mcs){
@@ -125,16 +100,13 @@ void Tasks_Create(void) {
     EchoQueueHandle      = xQueueCreate(1, sizeof(uint32_t));
     I2C1_MutexHandle     = xSemaphoreCreateMutex();
 
-    // Инициализация ультразвукового датчика
-    HC_SR04_Init(&us_lidar, &us_lidar_cfg);
-
     xTaskCreate(vHeartBeatTask, "HeartBeatTask", 128, NULL,
                 tskIDLE_PRIORITY + 1, &HeartBeatHandle);
 
-    xTaskCreate(vDisplayUpdateTask, "DisplayUpdateTask", 128, NULL,
+    xTaskCreate(vDisplayUpdateTask, "DisplayUpdateTask", 256, NULL,
                 tskIDLE_PRIORITY + 1, &DisplayUpdateTaskHandle);
     
-    xTaskCreate(vHC_SR04_Task, "HC_SR04_Task", 512, NULL,
+    xTaskCreate(vHC_SR04_Task, "FrontLidar", 512, NULL,
                 tskIDLE_PRIORITY + 2, &HC_SR04_TaskHandle);
 
     xTaskCreate(vActuatorTask, "ActuatorTask", 128, NULL,
@@ -190,7 +162,7 @@ void vDisplayUpdateTask(void *argument) {
 
             xSemaphoreTake(I2C1_MutexHandle, portMAX_DELAY);
 
-            uint8_t status = I2Cx_StartTransfer(I2C1, 0x78, 0x40); 
+            i2c_status_t status = I2Cx_StartTransfer(I2C1, 0x78, 0x40); 
 
             if (status == I2C_OK) {
                 DMA1->HIFCR = DMA_HIFCR_CTCIF6 | DMA_HIFCR_CHTIF6 | DMA_HIFCR_CTEIF6 | DMA_HIFCR_CDMEIF6 | DMA_HIFCR_CFEIF6;
@@ -213,15 +185,13 @@ void vDisplayUpdateTask(void *argument) {
             if (status != I2C_OK) {                    
                 xQueueOverwrite(I2C_ErrorQueueHandle, &status);  
                 
-                I2C1->CR1 |= I2C_CR1_SWRST;   
-                I2C1->CR1 &= ~I2C_CR1_SWRST;  
-                I2Cx_init(I2C1);              
+                I2Cx_init(I2C1, FAST_MODE);              
                 
                 xSemaphoreGive(I2C1_MutexHandle);
                 vTaskDelay(pdMS_TO_TICKS(500));
                 continue;         
             } else {
-                uint8_t clear_err = I2C_OK;
+                i2c_status_t clear_err = I2C_OK;
                 xQueueOverwrite(I2C_ErrorQueueHandle, &clear_err); 
             }
 
@@ -252,7 +222,7 @@ void vHC_SR04_Task(void *argument) {
                     uint32_t filtered_mm = MedianFilter(dist_mm);
                     snprintf(msg.text, sizeof(msg.text), "Dist: %4lu mm       ", filtered_mm);
 
-                    if (filtered_mm > 350U && filtered_mm < 600U) {
+                    if (filtered_mm > TRIGGER_ZONE_MIN_MM && filtered_mm < TRIGGER_ZONE_MAX_MM) {
                         is_in_trigger_zone = true;
                     }
                 } else {
@@ -263,6 +233,7 @@ void vHC_SR04_Task(void *argument) {
             }
         } else {
             snprintf(msg.text, sizeof(msg.text), "HC-SR04: Timeout    ");
+            HC_SR04_Reset(&us_lidar);
         }
 
         xQueueOverwrite(ActuatorQueueHandle, &is_in_trigger_zone);

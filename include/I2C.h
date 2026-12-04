@@ -1,44 +1,82 @@
 #ifndef I2C_H
 #define I2C_H
+
 #include "stm32f4xx.h"
 #include <stdbool.h>
+#include <stdint.h>
 
-// Описание ошибок шины по возвращаемому значению status
+/**
+ * @brief Коды возврата и статусы выполнения операций на шине I2C.
+ */
 typedef enum {
-    I2C_OK                    = 0,
-    I2C_ERR_BUSY_TIMEOUT      = 1,
-    I2C_ERR_START_TIMEOUT     = 2,
-    I2C_ERR_ADDR_TIMEOUT      = 3,
-    I2C_ERR_TXE_REG_TIMEOUT   = 4,
-    I2C_ERR_TXE_DATA_TIMEOUT  = 5,
-    I2C_ERR_TXE_STOP_TIMEOUT  = 6,
-    I2C_ERR_BTF_TIMEOUT       = 7,
-    I2C_ERR_NACK              = 8,
-    I2C_ERR_MAX_ERR_NUM
+    I2C_OK                    = 0,  ///< Операция выполнена успешно
+    I2C_ERR_BUSY_TIMEOUT      = 1,  ///< Таймаут ожидания освобождения шины (флаг BUSY)
+    I2C_ERR_START_TIMEOUT     = 2,  ///< Таймаут формирования условия START (флаг SB)
+    I2C_ERR_ADDR_TIMEOUT      = 3,  ///< Таймаут передачи адреса устройства (флаг ADDR)
+    I2C_ERR_TXE_REG_TIMEOUT   = 4,  ///< Таймаут готовности буфера передачи перед отправкой байта регистра
+    I2C_ERR_TXE_DATA_TIMEOUT  = 5,  ///< Таймаут завершения сдвига байта регистра (флаг TXE)
+    I2C_ERR_TXE_STOP_TIMEOUT  = 6,  ///< Таймаут готовности буфера передачи перед формированием STOP
+    I2C_ERR_BTF_TIMEOUT       = 7,  ///< Таймаут полного завершения передачи байта на шине (флаг BTF)
+    I2C_ERR_NACK              = 8,  ///< Получен сигнал NACK от ведомого устройства (флаг AF)
+    I2C_ERR_MAX_ERR_NUM             ///< Общее количество кодов статуса (граничное значение)
 } i2c_status_t;
 
-// Количество тактов до срабатывания таймаута
-#define I2C_WAIT_TIMEOUT 10000 
+/**
+ * @brief Доступные режимы скорости работы шины I2C.
+ */
+typedef enum {
+    STANDART_MODE = 100000U,    ///< Стандартный режим (Standard Mode) — до 100 кГц
+    FAST_MODE     = 400000U     ///< Быстрый режим (Fast Mode) — до 400 кГц
+} i2c_speed_t;
 
-// Враппер для циклов ожидания ответа
-#define I2C_WAIT_OR_RETURN(condition, err_code) do { \
-    volatile uint32_t __timeout = I2C_WAIT_TIMEOUT;  \
-    while (condition) {                              \
-        if (--__timeout == 0) return (err_code);     \
-    }                                                \
-} while(0)
-
-// Настройка пинов
+/**
+ * @brief Инициализация и настройка пина GPIO для работы в режиме альтернативной функции I2C.
+ * @note  Пин настраивается в режим Open-Drain с внутренней подтяжкой к питанию (Pull-Up)
+ *        и максимальной скоростью фронтов. Проверяется по таблице допустимых пинов STM32F401CC.
+ * @param GPIOx Указатель на порт GPIO (например, GPIOA, GPIOB).
+ * @param pin   Номер пина (0..15).
+ * @return true, если пин поддерживается аппаратным модулем I2C и успешно инициализирован;
+ *         false, если передана неподдерживаемая комбинация порта и пина.
+ */
 bool GPIO_init_I2Cx_pin(GPIO_TypeDef *GPIOx, uint8_t pin);
 
-//Настройка I2Cx
-void I2Cx_init(I2C_TypeDef *I2Cx);
+/**
+ * @brief Инициализация периферийного модуля I2C.
+ * @note  Перед вызовом тактирование соответствующего модуля I2C (RCC) и портов GPIO должно быть включено.
+ *        Функция автоматически вычисляет частоту шины APB1 на основе текущих делителей RCC.
+ * @param I2Cx  Указатель на периферийный модуль I2C (I2C1, I2C2 или I2C3).
+ * @param speed Требуемая скорость шины (STANDART_MODE или FAST_MODE).
+ */
+void I2Cx_init(I2C_TypeDef *I2Cx, i2c_speed_t speed);
 
-// Управление трансфером байтов по I2Cx
+/**
+ * @brief Запуск транзакции по шине I2C, адресация ведомого устройства и отправка байта регистра/команды.
+ * @note  После успешного выполнения шина остается в активном состоянии (без генерации STOP),
+ *        что позволяет продолжить потоковую запись данных в регистр DR с последующим вызовом I2Cx_StopTransfer().
+ * @param I2Cx        Указатель на периферийный модуль I2C.
+ * @param device_addr 8-битный адрес ведомого устройства на шине (7-битный адрес, сдвинутый влево на 1 бит, с битом R/W).
+ * @param reg_byte    Адрес целевого регистра или первый управляющий байт.
+ * @return Статус выполнения операции из перечисления i2c_status_t (I2C_OK при успехе).
+ */
 i2c_status_t I2Cx_StartTransfer(I2C_TypeDef *I2Cx, uint8_t device_addr, uint8_t reg_byte);
+
+/**
+ * @brief Ожидание завершения сдвига последнего байта и формирование условия STOP на шине.
+ * @note  Используется для корректного закрытия транзакции, открытой с помощью I2Cx_StartTransfer().
+ * @param I2Cx Указатель на периферийный модуль I2C.
+ * @return Статус выполнения операции из перечисления i2c_status_t (I2C_OK при успехе).
+ */
 i2c_status_t I2Cx_StopTransfer(I2C_TypeDef *I2Cx);
 
-// Отправка команд в I2C устройство (инициализация устройства)
+/**
+ * @brief Однократная запись одного байта данных (команды) в указанный регистр устройства.
+ * @note  Функция инкапсулирует полный цикл передачи: START -> Адрес -> Байт регистра -> Байт данных -> STOP.
+ * @param I2Cx        Указатель на периферийный модуль I2C.
+ * @param device_addr 8-битный адрес ведомого устройства на шине (с битом записи 0).
+ * @param reg_byte    Адрес регистра или управляющий префикс.
+ * @param cmd         Байт данных (команда), записываемый в устройство.
+ * @return Статус выполнения операции из перечисления i2c_status_t (I2C_OK при успехе).
+ */
 i2c_status_t I2Cx_SendCmd(I2C_TypeDef *I2Cx, uint8_t device_addr, uint8_t reg_byte, uint8_t cmd);
 
-#endif
+#endif /* I2C_H */

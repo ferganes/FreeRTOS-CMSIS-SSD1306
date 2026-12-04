@@ -3,6 +3,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
+#include "hc_sr04.h"
 
 extern TaskHandle_t HeartBeatHandle;
 extern TaskHandle_t DisplayUpdateTaskHandle;
@@ -14,6 +15,9 @@ extern QueueHandle_t I2C_ErrorQueueHandle;
 
 // вывод частоты МК на дисплей
 extern TaskHandle_t SysInfoTaskHandle;
+
+// Экземпляр датчика из main.c
+extern HC_SR04_t us_lidar;
 
 typedef struct {
     uint8_t x;          // Позиция по горизонтали (0..127)

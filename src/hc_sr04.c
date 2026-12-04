@@ -101,6 +101,24 @@ void HC_SR04_Init(HC_SR04_t *dev, const HC_SR04_Config_t *cfg) {
     TIM_Capture_Init(dev);
 }
 
+
+void HC_SR04_Reset(HC_SR04_t *dev) {
+
+    if (dev == NULL) return;
+
+    const HC_SR04_Config_t *c = &dev->cfg;
+    TIM_TypeDef *tim = c->tim;    
+
+    NVIC_DisableIRQ(c->irqn);
+
+    // Очищаем старые флаги захвата и помечаем датчик как свободный
+    dev->is_busy = false;
+    tim->SR = ~(TIM_SR_CC1IF | TIM_SR_CC2IF | TIM_SR_CC1OF | TIM_SR_CC2OF);    
+
+    NVIC_EnableIRQ(c->irqn);
+}
+
+
 /**
  * @brief Формирование стартового импульса Trig (12 мкс) для запуска замера.
  */

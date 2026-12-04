@@ -75,4 +75,7 @@ void HC_SR04_IRQHandler(HC_SR04_t *dev);
  */
 void HC_SR04_MeasureCallback(HC_SR04_t *dev, uint32_t pulse_us);
 
+
+void HC_SR04_Reset(HC_SR04_t *dev);
+
 #endif /* HC_SR04_H */
