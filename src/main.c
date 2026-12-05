@@ -9,7 +9,7 @@
 #include "clock.h"
 #include "gpio.h" 
 #include "I2C.h"
-#include "DMA.h"
+//#include "DMA.h"
 #include "ssd1306.h"
 #include "hc_sr04.h"
 
@@ -97,8 +97,6 @@ int main(void) {
     // Настройка I2C1
     I2Cx_init(I2C1, FAST_MODE);
   
-    DMA_init();
-
     // Дисплей
     SSD1306_Init();
 

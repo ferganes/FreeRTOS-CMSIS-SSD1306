@@ -14,6 +14,7 @@
 #include "I2C.h"
 #include "hc_sr04.h"
 #include "gpio.h" 
+#include "ssd1306.h"
 
 #define MEDIAN_WINDOW_SIZE          5U      // Размер окна медианного фильтра (количество выборок для сглаживания выбросов)
 #define HC_SR04_TRIGGER_PERIOD_MS   75U     // Период опроса датчика в мс (по даташиту >= 60 мс для затухания паразитных эхо-сигналов)
@@ -149,47 +150,33 @@ void vHeartBeatTask(void *argument) {
 
 // Таска обновления дисплея с автоматическим аппаратным восстановлением шины
 void vDisplayUpdateTask(void *argument) {
-
     (void)argument;
-    FrameBuffer_Clear();
     display_msg_t msg;
     
-    while (1) {       
+    while (1) {   
+
         if (xQueueReceive(DisplayQueueHandle, &msg, portMAX_DELAY) == pdPASS) {
+
             do {
                 FrameBuffer_WriteString(FrameBuffer_GetBuffer(), msg.text, msg.x, msg.page);
             } while (xQueueReceive(DisplayQueueHandle, &msg, 0) == pdPASS);
 
             xSemaphoreTake(I2C1_MutexHandle, portMAX_DELAY);
 
-            i2c_status_t status = I2Cx_StartTransfer(I2C1, 0x78, 0x40); 
+            i2c_status_t status = SSD1306_Update();
 
-            if (status == I2C_OK) {
-                DMA1->HIFCR = DMA_HIFCR_CTCIF6 | DMA_HIFCR_CHTIF6 | DMA_HIFCR_CTEIF6 | DMA_HIFCR_CDMEIF6 | DMA_HIFCR_CFEIF6;
-                DMA1_Stream6->NDTR = FrameBuffer_GetSize();
-                I2C1->CR2 |= I2C_CR2_DMAEN;   
-                DMA1_Stream6->CR |= DMA_SxCR_EN;
+            // Если что-то не так на шине, переинициализация шины и дисплея
+            if (status != I2C_OK) {   
 
-                bool is_BTF_received = (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500)) > 0);
-
-                if (is_BTF_received) {
-                    status = I2Cx_StopTransfer(I2C1);
-                } else {
-                    status = I2C_ERR_BTF_TIMEOUT; 
-                }
-
-                I2C1->CR2 &= ~I2C_CR2_DMAEN;
-                DMA1_Stream6->CR &= ~DMA_SxCR_EN;
-            }
-
-            if (status != I2C_OK) {                    
                 xQueueOverwrite(I2C_ErrorQueueHandle, &status);  
                 
-                I2Cx_init(I2C1, FAST_MODE);              
+                I2Cx_init(I2C1, FAST_MODE);
+                SSD1306_Init();
                 
                 xSemaphoreGive(I2C1_MutexHandle);
                 vTaskDelay(pdMS_TO_TICKS(500));
-                continue;         
+                continue;        
+
             } else {
                 i2c_status_t clear_err = I2C_OK;
                 xQueueOverwrite(I2C_ErrorQueueHandle, &clear_err); 
@@ -258,7 +245,7 @@ void vActuatorTask(void *argument) {
 
                 if (current_state) {
                     GPIO_SetPin(GPIOB, 5);
-                    snprintf(t.text, sizeof(t.text), "Start               ");
+                    snprintf(t.text, sizeof(t.text), "Engine start               ");
                 } else {
                     GPIO_ResetPin(GPIOB, 5);
                     snprintf(t.text, sizeof(t.text), "                    ");
