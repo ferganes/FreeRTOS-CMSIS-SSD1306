@@ -9,68 +9,54 @@
 #include "clock.h"
 #include "gpio.h" 
 #include "I2C.h"
-//#include "DMA.h"
 #include "ssd1306.h"
 #include "hc_sr04.h"
 
-// Настройки для SN1 датчика HC_SR04
-#define SN1_TRIG_PORT                   GPIOA
-#define SN1_ECHO_PORT                   GPIOA
-#define SN1_TRIG_PIN                    0U
-#define SN1_ECHO_PIN                    1U
-#define SN1_ECHO_TIM_AF                 1U      // AF1 для TIM2_CH2 на пине PA1
-#define SN1_APB1_TIM_CLK_HZ             84000000U // 84 МГц
 
-// Инициализация пина светодиода (PC13)
-static void led_init(void) {
-    GPIO_PinInit_t led_cfg = {
-        .port  = GPIOC,
-        .pin   = 13,
-        .mode  = GPIO_MODE_OUTPUT,
-        .otype = GPIO_OTYPE_PP,
-        .speed = GPIO_SPEED_LOW,
-        .pupd  = GPIO_PUPD_NONE,
-        .af    = 0
+static void board_pins_init(void) {
+
+    GPIO_PinInit_t pins[] = {
+        {.port = GPIOA, .pin = 0U, .mode = GPIO_MODE_OUTPUT, .otype = GPIO_OTYPE_PP, .speed = GPIO_SPEED_VERY_HIGH, .pupd = GPIO_PUPD_NONE, .af = 0U,}, // trig
+        {.port = GPIOA, .pin = 1U, .mode = GPIO_MODE_AF, .otype = GPIO_OTYPE_PP, .speed = GPIO_SPEED_LOW, .pupd = GPIO_PUPD_DOWN, .af = 1U,}, // echo
+        {.port = GPIOB, .pin = 5U, .mode = GPIO_MODE_OUTPUT, .otype = GPIO_OTYPE_PP, .speed = GPIO_SPEED_LOW, .pupd = GPIO_PUPD_NONE, .af = 0U}, // actuator task led
+        {.port = GPIOC, .pin = 13, .mode = GPIO_MODE_OUTPUT, .otype = GPIO_OTYPE_PP, .speed = GPIO_SPEED_LOW, .pupd  = GPIO_PUPD_NONE, .af = 0U}, // PC13 led
+        {.port = GPIOB, .pin = 6U, .mode = GPIO_MODE_AF, .otype = GPIO_OTYPE_OD, .speed = GPIO_SPEED_VERY_HIGH, .pupd  = GPIO_PUPD_UP, .af = 4U}, // I2C1_SCL (AF4)
+        {.port = GPIOB, .pin = 7U, .mode = GPIO_MODE_AF, .otype = GPIO_OTYPE_OD, .speed = GPIO_SPEED_VERY_HIGH, .pupd  = GPIO_PUPD_UP, .af = 4U}, // I2C1_SDA (AF4)
+
     };
-    GPIO_PinInit(&led_cfg);
-    GPIO_SetPin(GPIOC, 13);
+
+                //     .port  = GPIOx,
+                // .pin   = pin,
+                // .mode  = GPIO_MODE_AF,
+                // .otype = GPIO_OTYPE_OD,
+                // .speed = GPIO_SPEED_VERY_HIGH,
+                // .pupd  = GPIO_PUPD_UP,
+                // .af    = allowed_i2c_pins[i].af
+
+    uint8_t len = sizeof(pins) / sizeof(pins[0]);
+
+    for(int i = 0; i < len; i++) {
+        GPIO_PinInit(&pins[i]);
+    }
+
 }
 
-/* Инициализация и создание SN1 датчика HC_SR04 */
+// Экземпляр датчика HC_SR04
 static const HC_SR04_Config_t us_lidar_cfg = {
-    .trig_port = SN1_TRIG_PORT,
-    .echo_port = SN1_ECHO_PORT,   
-    .trig_pin = SN1_TRIG_PIN,
-    .echo_pin = SN1_ECHO_PIN,
-    .echo_tim_af = SN1_ECHO_TIM_AF,
-    .echo_tim_ch = HC_SR04_TIM_CH2,
     .tim = TIM2,
-    .tim_clk_hz = SN1_APB1_TIM_CLK_HZ,
-    .irqn = TIM2_IRQn 
+    .tim_clk_hz = 84000000U,
+    .irqn = TIM2_IRQn,
+    .echo_tim_ch = HC_SR04_TIM_CH2,
+    .trig_port = GPIOA,
+    .trig_pin_mask = (1U << 0),
+    .echo_port = GPIOA,
+    .echo_pin_mask = (1U << 1),
 };
 
 HC_SR04_t us_lidar;
 
 void TIM2_IRQHandler(void) {
     HC_SR04_IRQHandler(&us_lidar);
-}
-
-/**/
-
-static void engine_start_led_init(void){
-
-    GPIO_PinInit_t led_cfg = {
-        .port  = GPIOB,
-        .pin   = 5,
-        .mode  = GPIO_MODE_OUTPUT,
-        .otype = GPIO_OTYPE_PP,
-        .speed = GPIO_SPEED_LOW,
-        .pupd  = GPIO_PUPD_NONE,
-        .af    = 0
-    };
-    
-    GPIO_PinInit(&led_cfg);
-    GPIO_ResetPin(GPIOB, 5);
 }
 
 int main(void) {
@@ -84,15 +70,18 @@ int main(void) {
 
     // Тактирование периферии
     PeriphClock_Init();
+
+    board_pins_init();
     
     // Настройка GPIO пинов для дисплея на I2C1 (PB6 - SCL, PB7 - SDA)
-    GPIO_init_I2Cx_pin(GPIOB, 6);
-    GPIO_init_I2Cx_pin(GPIOB, 7);
+    GPIO_SetPin(GPIOB, 6);
+    GPIO_SetPin(GPIOB, 7);
 
-    engine_start_led_init();
-    
-    // Тестовый светодиод, убрать потом
-    led_init();
+    // reset actuator led task
+    GPIO_ResetPin(GPIOB, 5); 
+
+    // integrated led PC13
+    GPIO_SetPin(GPIOC, 13);
     
     // Настройка I2C1
     I2Cx_init(I2C1, FAST_MODE);

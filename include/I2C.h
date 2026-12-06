@@ -19,7 +19,7 @@ typedef enum {
     FAST_MODE     = 400000U
 } i2c_speed_t;
 
-bool GPIO_init_I2Cx_pin(GPIO_TypeDef *GPIOx, uint8_t pin);
+
 void I2Cx_init(I2C_TypeDef *I2Cx, i2c_speed_t speed);
 
 // Функция отправки. Короткие пакеты отправляет напрямую, длинные — через DMA. DMA привязано к I2C1

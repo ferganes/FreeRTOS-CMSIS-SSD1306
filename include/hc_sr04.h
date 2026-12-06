@@ -23,17 +23,19 @@ typedef enum {
 
 /**
  * @brief Аппаратная конфигурация экземпляра датчика HC-SR04.
+ * @note  Пины GPIO должны быть предварительно настроены на уровне платы (BSP):
+ *        Trig -> Output Push-Pull, Echo -> Alternate Function (TIMx).
  */
 typedef struct {
-    GPIO_TypeDef *trig_port;            ///< Порт GPIO управляющего входа Trig (например, GPIOA)
-    GPIO_TypeDef *echo_port;            ///< Порт GPIO выходного сигнала Echo (например, GPIOA)
-    uint8_t trig_pin;                   ///< Номер пина Trig (0..15)
-    uint8_t echo_pin;                   ///< Номер пина Echo (0..15)
-    uint8_t echo_tim_af;                ///< Номер альтернативной функции GPIO для подключения пина Echo к таймеру (0..15)
-    HC_SR04_TimChannel_t echo_tim_ch;   ///< Канал таймера, на который заведен сигнал Echo (CH1 или CH2)
-    TIM_TypeDef *tim;                   ///< Указатель на периферийный модуль таймера (TIM2, TIM3 и т.д.)
     uint32_t tim_clk_hz;                ///< Тактовая частота шины таймера в Гц (для расчета предделителя на 1 МГц)
+    HC_SR04_TimChannel_t echo_tim_ch;   ///< Канал таймера, на который заведен сигнал Echo (CH1 или CH2)
+    TIM_TypeDef *tim;                   ///< Указатель на периферийный модуль таймера (TIM2, TIM3 и т.д.)    
     IRQn_Type irqn;                     ///< Номер вектора прерывания таймера в контроллере NVIC (например, TIM2_IRQn)
+    
+    GPIO_TypeDef *trig_port;            ///< Порт GPIO вывода Trig (например, GPIOA)
+    uint16_t trig_pin_mask;             ///< Битовая маска вывода Trig (например, 1U << 0)
+    GPIO_TypeDef *echo_port;            ///< Порт GPIO вывода Echo (например, GPIOA)
+    uint16_t echo_pin_mask;             ///< Битовая маска вывода Echo (например, 1U << 1)
 } HC_SR04_Config_t;
 
 /**
@@ -45,37 +47,10 @@ typedef struct {
     uint32_t last_measurement;          ///< Длительность последнего измеренного импульса Echo в мкс
 } HC_SR04_t;
 
-/**
- * @brief Инициализация пинов GPIO, режима захвата таймера и прерываний для датчика.
- * @note  Перед вызовом тактирование выбранного таймера (RCC) должно быть включено.
- * @param dev Указатель на структуру экземпляра датчика.
- * @param cfg Указатель на структуру с настройками подключения.
- */
 void HC_SR04_Init(HC_SR04_t *dev, const HC_SR04_Config_t *cfg);
-
-/**
- * @brief Запуск нового измерения (формирование импульса Trig длительностью ~12 мкс).
- * @note  Если предыдущее измерение еще не завершено (is_busy == true), вызов игнорируется.
- *        Если линия Echo зависла в лог. '1', принудительно генерируется прерывание с кодом ошибки.
- * @param dev Указатель на структуру экземпляра датчика.
- */
 void HC_SR04_Trigger(HC_SR04_t *dev);
-
-/**
- * @brief Обработчик прерывания таймера по захвату заднего фронта импульса Echo.
- * @note  Должен вызываться из системного вектора прерывания таймера (например, TIM2_IRQHandler).
- * @param dev Указатель на структуру экземпляра датчика, привязанного к этому таймеру.
- */
 void HC_SR04_IRQHandler(HC_SR04_t *dev);
-
-/**
- * @brief Пользовательский колбэк завершения измерения (вызывается из контекста прерывания ISR).
- * @param dev      Указатель на датчик, завершивший измерение.
- * @param pulse_us Длительность импульса Echo в микросекундах или HC_SR04_EVENT_OUT_OF_RANGE при ошибке.
- */
 void HC_SR04_MeasureCallback(HC_SR04_t *dev, uint32_t pulse_us);
-
-
 void HC_SR04_Reset(HC_SR04_t *dev);
 
-#endif /* HC_SR04_H */
+#endif

@@ -245,7 +245,7 @@ void vActuatorTask(void *argument) {
 
                 if (current_state) {
                     GPIO_SetPin(GPIOB, 5);
-                    snprintf(t.text, sizeof(t.text), "Engine start               ");
+                    snprintf(t.text, sizeof(t.text), "Engine ARGGGGHH               ");
                 } else {
                     GPIO_ResetPin(GPIOB, 5);
                     snprintf(t.text, sizeof(t.text), "                    ");

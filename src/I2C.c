@@ -17,17 +17,6 @@ typedef struct {
     uint8_t af;
 } I2C_PinConfig_t;
 
-static const I2C_PinConfig_t allowed_i2c_pins[] = {
-    {GPIOB, 6, 4},  // I2C1_SCL (AF4)
-    {GPIOB, 7, 4},  // I2C1_SDA (AF4)
-    {GPIOB, 8, 4},  // I2C1_SCL (AF4)
-    {GPIOB, 9, 4},  // I2C1_SDA (AF4)
-    {GPIOB, 10, 4}, // I2C2_SCL (AF4)
-    {GPIOB, 3,  9}, // I2C2_SDA (AF9)
-    {GPIOA, 8, 4},  // I2C3_SCL (AF4)
-    {GPIOB, 4, 9}   // I2C3_SDA (AF9)
-};
-
 // Внутренний семафор для синхронизации прерывания DMA с вызывающей задачей
 static SemaphoreHandle_t i2c1_dma_sem = NULL;
 
@@ -74,27 +63,6 @@ static void i2c1_dma_init(void) {
 
     NVIC_SetPriority(DMA1_Stream6_IRQn, 5);
     NVIC_EnableIRQ(DMA1_Stream6_IRQn);
-}
-
-bool GPIO_init_I2Cx_pin(GPIO_TypeDef *GPIOx, uint8_t pin) {
-
-    uint8_t count = sizeof(allowed_i2c_pins) / sizeof(allowed_i2c_pins[0]);
-
-    for (uint8_t i = 0; i < count; i++) {
-        if (allowed_i2c_pins[i].port == GPIOx && allowed_i2c_pins[i].pin == pin) {
-            GPIO_PinInit_t cfg = {
-                .port  = GPIOx,
-                .pin   = pin,
-                .mode  = GPIO_MODE_AF,
-                .otype = GPIO_OTYPE_OD,
-                .speed = GPIO_SPEED_VERY_HIGH,
-                .pupd  = GPIO_PUPD_UP,
-                .af    = allowed_i2c_pins[i].af
-            };
-            return GPIO_PinInit(&cfg);
-        }
-    }
-    return false;
 }
 
 void I2Cx_init(I2C_TypeDef *I2Cx, i2c_speed_t speed) {

@@ -1,6 +1,4 @@
 #include "hc_sr04.h"
-#include "gpio.h"
-
 #include <stddef.h>
 
 // Параметры конфигурации аппаратного таймера
@@ -12,11 +10,6 @@
 // Паспортные константы датчика HC-SR04
 #define HC_SR04_TRIG_PULSE_MCS      12U         // Длительность стартового импульса Trig (по даташиту >= 10 мкс)
 
-/**
- * @brief Настройка таймера в режим PWM Input для захвата длительности импульса Echo.
- * @note  Один канал таймера настраивается на прямой вход (передний фронт),
- *        соседний канал — на перекрестный вход (задний фронт + генерация прерывания).
- */
 static void TIM_Capture_Init(HC_SR04_t *dev) {
 
     TIM_TypeDef *tim = dev->cfg.tim;
@@ -58,12 +51,9 @@ static void TIM_Capture_Init(HC_SR04_t *dev) {
     tim->CR1 |= TIM_CR1_CEN;
 }
 
-/**
- * @brief Инициализация GPIO и таймера для конкретного экземпляра датчика HC-SR04.
- */
 void HC_SR04_Init(HC_SR04_t *dev, const HC_SR04_Config_t *cfg) {
 
-    if (dev == NULL || cfg == NULL) return;
+    if (dev == NULL || cfg == NULL || cfg->trig_port == NULL || cfg->echo_port == NULL) return;
 
     // Сохраняем конфигурацию и сбрасываем начальное состояние
     dev->cfg = *cfg;
@@ -71,36 +61,13 @@ void HC_SR04_Init(HC_SR04_t *dev, const HC_SR04_Config_t *cfg) {
 
     dev->is_busy = false; 
     dev->last_measurement = 0;
-    
-    // Настройка вывода Trig (цифровой выход Push-Pull)
-    GPIO_PinInit_t trig_cfg = { 
-        c->trig_port,
-        c->trig_pin,
-        GPIO_MODE_OUTPUT, 
-        GPIO_OTYPE_PP, 
-        GPIO_SPEED_VERY_HIGH, 
-        GPIO_PUPD_NONE,
-        0U
-    };
-    GPIO_PinInit(&trig_cfg);
-    GPIO_ResetPin(c->trig_port, c->trig_pin);
- 
-    // Настройка вывода Echo (альтернативная функция таймера с подтяжкой к земле)
-    GPIO_PinInit_t echo_cfg = {
-        c->echo_port,
-        c->echo_pin, 
-        GPIO_MODE_AF, 
-        GPIO_OTYPE_PP, 
-        GPIO_SPEED_LOW, 
-        GPIO_PUPD_DOWN, 
-        c->echo_tim_af
-    };
-    GPIO_PinInit(&echo_cfg);
+
+    // Гарантируем низкий уровень на линии Trig
+    c->trig_port->BSRR = (uint32_t)c->trig_pin_mask << 16U;
 
     // Инициализация аппаратного захвата таймера
     TIM_Capture_Init(dev);
 }
-
 
 void HC_SR04_Reset(HC_SR04_t *dev) {
 
@@ -118,10 +85,6 @@ void HC_SR04_Reset(HC_SR04_t *dev) {
     NVIC_EnableIRQ(c->irqn);
 }
 
-
-/**
- * @brief Формирование стартового импульса Trig (12 мкс) для запуска замера.
- */
 void HC_SR04_Trigger(HC_SR04_t *dev) {
 
     if (dev == NULL || dev->is_busy) return;
@@ -130,7 +93,7 @@ void HC_SR04_Trigger(HC_SR04_t *dev) {
     TIM_TypeDef *tim = c->tim;
 
     // Если линия Echo зависла в '1', принудительно вызываем прерывание захвата для обработки ошибки
-    if (c->echo_port->IDR & (1U << c->echo_pin)) {        
+    if (c->echo_port->IDR & c->echo_pin_mask) {        
         if (c->echo_tim_ch == HC_SR04_TIM_CH1) {
             tim->EGR = TIM_EGR_CC2G;        
         } else {
@@ -144,17 +107,14 @@ void HC_SR04_Trigger(HC_SR04_t *dev) {
     dev->is_busy = true;
 
     // Формируем импульс длительностью 12 мкс по счетчику таймера
-    GPIO_SetPin(c->trig_port, c->trig_pin);
+    c->trig_port->BSRR = c->trig_pin_mask;
 
     uint32_t start_us = tim->CNT;
     while ((tim->CNT - start_us) < HC_SR04_TRIG_PULSE_MCS) {}
     
-    GPIO_ResetPin(c->trig_port, c->trig_pin);
+    c->trig_port->BSRR = (uint32_t)c->trig_pin_mask << 16U;
 }
 
-/**
- * @brief Обработка прерывания по заднему фронту Echo и расчет длительности импульса.
- */
 void HC_SR04_IRQHandler(HC_SR04_t *dev) {
 
     if (dev == NULL) return;
@@ -183,7 +143,7 @@ void HC_SR04_IRQHandler(HC_SR04_t *dev) {
 
     if (captured) {
         // Если после захвата Echo всё ещё в '1' (программный триггер ошибки), фиксируем Out of range
-        uint32_t pulse_mcs = (c->echo_port->IDR & (1U << c->echo_pin))
+        uint32_t pulse_mcs = (c->echo_port->IDR & c->echo_pin_mask)
                             ? HC_SR04_EVENT_OUT_OF_RANGE
                             : (falling_edge - rising_edge);
 
