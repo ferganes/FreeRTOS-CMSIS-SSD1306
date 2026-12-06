@@ -11,12 +11,6 @@
 #define I2C_DMA_THRESHOLD   4U      // Пакеты больше 4 байт для I2C1 пойдут через DMA
 #define I2C_DMA_TIMEOUT_MS  500U    // Таймаут ожидания завершения DMA
 
-typedef struct {
-    GPIO_TypeDef *port;
-    uint8_t pin;
-    uint8_t af;
-} I2C_PinConfig_t;
-
 // Внутренний семафор для синхронизации прерывания DMA с вызывающей задачей
 static SemaphoreHandle_t i2c1_dma_sem = NULL;
 

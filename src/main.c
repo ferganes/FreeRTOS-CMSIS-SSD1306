@@ -12,8 +12,7 @@
 #include "ssd1306.h"
 #include "hc_sr04.h"
 
-
-static void board_pins_init(void) {
+static void Board_Pins_Init(void) {
 
     GPIO_PinInit_t pins[] = {
         {.port = GPIOA, .pin = 0U, .mode = GPIO_MODE_OUTPUT, .otype = GPIO_OTYPE_PP, .speed = GPIO_SPEED_VERY_HIGH, .pupd = GPIO_PUPD_NONE, .af = 0U,}, // trig
@@ -25,20 +24,11 @@ static void board_pins_init(void) {
 
     };
 
-                //     .port  = GPIOx,
-                // .pin   = pin,
-                // .mode  = GPIO_MODE_AF,
-                // .otype = GPIO_OTYPE_OD,
-                // .speed = GPIO_SPEED_VERY_HIGH,
-                // .pupd  = GPIO_PUPD_UP,
-                // .af    = allowed_i2c_pins[i].af
-
     uint8_t len = sizeof(pins) / sizeof(pins[0]);
 
     for(int i = 0; i < len; i++) {
         GPIO_PinInit(&pins[i]);
     }
-
 }
 
 // Экземпляр датчика HC_SR04
@@ -71,22 +61,22 @@ int main(void) {
     // Тактирование периферии
     PeriphClock_Init();
 
-    board_pins_init();
+    Board_Pins_Init();
     
     // Настройка GPIO пинов для дисплея на I2C1 (PB6 - SCL, PB7 - SDA)
     GPIO_SetPin(GPIOB, 6);
     GPIO_SetPin(GPIOB, 7);
 
-    // reset actuator led task
-    GPIO_ResetPin(GPIOB, 5); 
-
     // integrated led PC13
     GPIO_SetPin(GPIOC, 13);
+
+    // reset actuator led task
+    GPIO_ResetPin(GPIOB, 5); 
     
     // Настройка I2C1
     I2Cx_init(I2C1, FAST_MODE);
   
-    // Дисплей
+    // Дисплей SSD1306
     SSD1306_Init();
 
     // Датчик HC_SR04
