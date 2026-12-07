@@ -2,19 +2,19 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#include "stm32f4xx.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
 #include "semphr.h"
 #include "timers.h"
 
+#include "clock.h"
 #include "tasks.h"
 #include "framebuffer.h"
 #include "I2C.h"
 #include "hc_sr04.h"
-#include "gpio.h" 
 #include "ssd1306.h"
+#include "board.h"
 
 #define MEDIAN_WINDOW_SIZE          5U      // Размер окна медианного фильтра (количество выборок для сглаживания выбросов)
 #define HC_SR04_TRIGGER_PERIOD_MS   75U     // Период опроса датчика в мс (по даташиту >= 60 мс для затухания паразитных эхо-сигналов)
@@ -25,7 +25,6 @@
 #define CM_TO_MM_MULTIPLIER         10U     // Множитель для перевода сантиметров в миллиметры (сохраняет точность при целочисленном делении)
 #define TRIGGER_ZONE_MIN_MM         350U    // Нижняя граница диапазона измеряемого расстояния (мм)
 #define TRIGGER_ZONE_MAX_MM         600U    // Верхняя граница зоны диапазона измеряемого расстояния (мм)
-
 
 TaskHandle_t HeartBeatHandle         = NULL;
 TaskHandle_t DisplayUpdateTaskHandle = NULL;
@@ -41,35 +40,28 @@ SemaphoreHandle_t I2C1_MutexHandle   = NULL;
 
 static TimerHandle_t TriggerTimerHandle = NULL;
 
-
-
-// Колбэк драйвера HC-SR04, вызывается из прерывания TIM2
-void HC_SR04_MeasureCallback(HC_SR04_t *dev, uint32_t pulse_mcs){
-
-    (void)dev;
-    
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-
-    if (EchoQueueHandle != NULL) {
-        xQueueOverwriteFromISR(EchoQueueHandle, &pulse_mcs, &xHigherPriorityTaskWoken);
-    }
-
-    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
-}
-
-static uint32_t MedianFilter(uint32_t new_val){
+static uint32_t MedianFilter(uint32_t new_val, bool reset){
 
     static uint32_t buf[MEDIAN_WINDOW_SIZE] = {0};
     static uint8_t idx = 0;
     static uint8_t count = 0;
 
+    if (reset) {
+        idx = 0;
+        count = 0;
+        return 0;
+    }
+
     buf[idx] = new_val;
+
     idx = (idx + 1U) % MEDIAN_WINDOW_SIZE;
+
     if (count < MEDIAN_WINDOW_SIZE) {
         count++;
     }
 
     uint32_t sorted[MEDIAN_WINDOW_SIZE];
+
     for (uint8_t i = 0; i < count; i++) {
         sorted[i] = buf[i];
     }
@@ -87,9 +79,46 @@ static uint32_t MedianFilter(uint32_t new_val){
     return sorted[count / 2U];
 }
 
-static void vTriggerTimerCallback(TimerHandle_t xTimer) {    
+static bool EvaluateDistance(uint32_t echo_duration_mcs, display_msg_t *msg) {
+
+    if (echo_duration_mcs == HC_SR04_EVENT_OUT_OF_RANGE) {
+        snprintf(msg->text, sizeof(msg->text), "Dist: Out of range  ");
+        MedianFilter(0, true);
+        return false;
+    }
+
+    uint32_t dist_mm = (echo_duration_mcs * CM_TO_MM_MULTIPLIER) / SOUND_SPEED_DIVISOR;
+
+    if (dist_mm < HC_SR04_MIN_DIST_MM || dist_mm > HC_SR04_MAX_DIST_MM) {
+        snprintf(msg->text, sizeof(msg->text), "Dist: Out of range  ");
+        MedianFilter(0, true);
+        return false;
+    }
+
+    uint32_t filtered_mm = MedianFilter(dist_mm, false);
+    snprintf(msg->text, sizeof(msg->text), "Dist: %4lu mm       ", filtered_mm);
+
+    return (filtered_mm > TRIGGER_ZONE_MIN_MM) && (filtered_mm < TRIGGER_ZONE_MAX_MM); // false or true
+}
+
+
+static void TriggerTimerCallback(TimerHandle_t xTimer) {    
     (void)xTimer;
     HC_SR04_Trigger(&sensor_lidar_rear);
+}
+
+// Колбэк драйвера HC-SR04, вызывается из прерывания TIM2
+void HC_SR04_MeasureCallback(HC_SR04_t *dev, uint32_t pulse_mcs){
+
+    (void)dev;
+    
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+
+    if (EchoQueueHandle != NULL) {
+        xQueueOverwriteFromISR(EchoQueueHandle, &pulse_mcs, &xHigherPriorityTaskWoken);
+    }
+
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
 
 void Tasks_Create(void) {
@@ -124,7 +153,7 @@ void vHeartBeatTask(void *argument) {
     i2c_status_t last_error = I2C_OK;
 
     // Выключаем встроенный светодиод PC13
-    GPIOC->BSRR = GPIO_BSRR_BS13;
+    Board_Led_Off();
 
     while (1) {
         if (xQueueReceive(I2C_ErrorQueueHandle, &error_code, 0) == pdPASS) {
@@ -133,16 +162,16 @@ void vHeartBeatTask(void *argument) {
         
         if (last_error > I2C_OK && last_error < I2C_ERR_MAX_ERR_NUM) {
             for (uint8_t i = 0; i < last_error; i++) {
-                GPIOC->BSRR = GPIO_BSRR_BR13;
+                Board_Led_On();
                 vTaskDelay(pdMS_TO_TICKS(200));
-                GPIOC->BSRR = GPIO_BSRR_BS13;
+                Board_Led_Off();
                 vTaskDelay(pdMS_TO_TICKS(700)); 
             }
             vTaskDelay(pdMS_TO_TICKS(3000));
         } else {            
-            GPIOC->BSRR = GPIO_BSRR_BR13;   
+            Board_Led_On();  
             vTaskDelay(pdMS_TO_TICKS(10));  
-            GPIOC->BSRR = GPIO_BSRR_BS13;   
+            Board_Led_Off();   
             vTaskDelay(pdMS_TO_TICKS(2000));
         }
     }     
@@ -157,11 +186,11 @@ void vDisplayUpdateTask(void *argument) {
 
         if (xQueueReceive(DisplayQueueHandle, &msg, portMAX_DELAY) == pdPASS) {
 
+            xSemaphoreTake(I2C1_MutexHandle, portMAX_DELAY);
+
             do {
                 FrameBuffer_WriteString(FrameBuffer_GetBuffer(), msg.text, msg.x, msg.page);
             } while (xQueueReceive(DisplayQueueHandle, &msg, 0) == pdPASS);
-
-            xSemaphoreTake(I2C1_MutexHandle, portMAX_DELAY);
 
             i2c_status_t status = SSD1306_Update();
 
@@ -170,8 +199,7 @@ void vDisplayUpdateTask(void *argument) {
 
                 xQueueOverwrite(I2C_ErrorQueueHandle, &status);  
                 
-                I2Cx_init(I2C1, FAST_MODE);
-                SSD1306_Init();
+                Board_Display_And_I2Cx_Recover();
                 
                 xSemaphoreGive(I2C1_MutexHandle);
                 vTaskDelay(pdMS_TO_TICKS(500));
@@ -189,68 +217,66 @@ void vDisplayUpdateTask(void *argument) {
 
 // Event-driven таска опроса ультразвукового дальномера HC-SR04 (PA0 -> Trig, PA1 -> Echo)
 void vHC_SR04_Task(void *argument) {
+
     (void)argument;
 
     display_msg_t msg = { .x = 0, .page = 2 };
     uint32_t echo_duration_mcs = 0;
 
-    TriggerTimerHandle = xTimerCreate("TrigTmr", pdMS_TO_TICKS(HC_SR04_TRIGGER_PERIOD_MS), pdTRUE, NULL, vTriggerTimerCallback);
+    bool last_trigger_state = false;
+
+    TriggerTimerHandle = xTimerCreate("TrigTmr", pdMS_TO_TICKS(HC_SR04_TRIGGER_PERIOD_MS), pdTRUE, NULL, TriggerTimerCallback);
     configASSERT(TriggerTimerHandle != NULL);
     xTimerStart(TriggerTimerHandle, 0);
 
     while (1) {
+
         bool is_in_trigger_zone = false;
 
         if (xQueueReceive(EchoQueueHandle, &echo_duration_mcs, pdMS_TO_TICKS(HC_SR04_ECHO_TIMEOUT_MS)) == pdPASS) {
-            if (echo_duration_mcs != HC_SR04_EVENT_OUT_OF_RANGE) {
-                uint32_t dist_mm = (echo_duration_mcs * CM_TO_MM_MULTIPLIER) / SOUND_SPEED_DIVISOR;
-
-                if (dist_mm >= HC_SR04_MIN_DIST_MM && dist_mm <= HC_SR04_MAX_DIST_MM) {
-                    uint32_t filtered_mm = MedianFilter(dist_mm);
-                    snprintf(msg.text, sizeof(msg.text), "Dist: %4lu mm       ", filtered_mm);
-
-                    if (filtered_mm > TRIGGER_ZONE_MIN_MM && filtered_mm < TRIGGER_ZONE_MAX_MM) {
-                        is_in_trigger_zone = true;
-                    }
-                } else {
-                    snprintf(msg.text, sizeof(msg.text), "Dist: Out of range  ");
-                }
-            } else {
-                snprintf(msg.text, sizeof(msg.text), "Dist: Out of range  ");
-            }
+            is_in_trigger_zone = EvaluateDistance(echo_duration_mcs, &msg);
         } else {
             snprintf(msg.text, sizeof(msg.text), "HC-SR04: Timeout    ");
+            MedianFilter(0, true);
             HC_SR04_Reset(&sensor_lidar_rear);
         }
 
-        xQueueOverwrite(ActuatorQueueHandle, &is_in_trigger_zone);
+        if (is_in_trigger_zone != last_trigger_state) {
+            last_trigger_state = is_in_trigger_zone;
+            xQueueOverwrite(ActuatorQueueHandle, &is_in_trigger_zone);
+        }
+
         xQueueSend(DisplayQueueHandle, &msg, portMAX_DELAY);
-    }
+    }    
 }
 
 // Таска управления исполнительным механизмом на PB5
 void vActuatorTask(void *argument) {
+
     (void)argument;
 
     display_msg_t t = { .x = 0, .page = 4 };
+
     bool target_state = false;
     bool current_state = false;
 
-    GPIO_ResetPin(GPIOB, 5);
+    Board_Actuator_Off();
 
     while (1) {
+
         if (xQueueReceive(ActuatorQueueHandle, &target_state, portMAX_DELAY) == pdPASS) {
+
             if (target_state != current_state) {
+
                 current_state = target_state;
 
                 if (current_state) {
-                    GPIO_SetPin(GPIOB, 5);
-                    snprintf(t.text, sizeof(t.text), "Engine ARGHHH KHH               ");
+                    Board_Actuator_On();
+                    snprintf(t.text, sizeof(t.text), "Start               ");
                 } else {
-                    GPIO_ResetPin(GPIOB, 5);
+                    Board_Actuator_Off();
                     snprintf(t.text, sizeof(t.text), "                    ");
-                }
-
+                }                
                 xQueueSend(DisplayQueueHandle, &t, portMAX_DELAY);
             }
         }
@@ -259,19 +285,12 @@ void vActuatorTask(void *argument) {
 
 // Выводит частоту системы и шины на дисплей
 void vSysInfoTask(void *argument) {
+
     (void)argument;
     display_msg_t msg = { .x = 0, .page = 0 };
 
-    SystemCoreClockUpdate();
-    uint32_t sys_mhz = SystemCoreClock / 1000000U;
-
-    uint32_t ppre1 = (RCC->CFGR & RCC_CFGR_PPRE1) >> RCC_CFGR_PPRE1_Pos;
-    uint32_t apb1_clk = SystemCoreClock;
-
-    if (ppre1 >= 4U) {
-        apb1_clk = SystemCoreClock >> (ppre1 - 3U);
-    }
-    uint32_t apb1_mhz = apb1_clk / 1000000U;
+    uint32_t sys_mhz = Clock_GetSysFreqHz() / 1000000U;
+    uint32_t apb1_mhz = Clock_GetAPB1FreqHz() / 1000000U;
 
     while (1) {
         snprintf(msg.text, sizeof(msg.text), "SYS:%luM APB1:%luM ", sys_mhz, apb1_mhz);

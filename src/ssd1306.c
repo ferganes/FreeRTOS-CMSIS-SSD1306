@@ -31,7 +31,7 @@ static const uint8_t Display_InitSequence[] = {
 };
 
 i2c_status_t SSD1306_Init(void) {
-
+    
     FrameBuffer_Clear();
     // Отправляем массив инициализации
     return I2Cx_Write(SSD1306_I2C_PORT,
