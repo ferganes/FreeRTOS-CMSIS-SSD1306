@@ -32,7 +32,7 @@ static void Board_Pins_Init(void) {
 }
 
 // Экземпляр датчика HC_SR04
-static const HC_SR04_Config_t us_lidar_cfg = {
+static const HC_SR04_Config_t sensor_lidar_rear_cfg = {
     .tim = TIM2,
     .tim_clk_hz = 84000000U,
     .irqn = TIM2_IRQn,
@@ -43,10 +43,12 @@ static const HC_SR04_Config_t us_lidar_cfg = {
     .echo_pin_mask = (1U << 1),
 };
 
-HC_SR04_t us_lidar;
+HC_SR04_t sensor_lidar_rear;
 
 void TIM2_IRQHandler(void) {
-    HC_SR04_IRQHandler(&us_lidar);
+    HC_SR04_IRQHandler(&sensor_lidar_rear);
+    // HC_SR04_IRQHandler(&sensor_left);
+    // HC_SR04_IRQHandler(&sensor_right);
 }
 
 int main(void) {
@@ -80,7 +82,7 @@ int main(void) {
     SSD1306_Init();
 
     // Датчик HC_SR04
-    HC_SR04_Init(&us_lidar, &us_lidar_cfg);
+    HC_SR04_Init(&sensor_lidar_rear, &sensor_lidar_rear_cfg);
    
     Tasks_Create();
 

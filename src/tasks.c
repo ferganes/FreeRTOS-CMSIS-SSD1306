@@ -89,7 +89,7 @@ static uint32_t MedianFilter(uint32_t new_val){
 
 static void vTriggerTimerCallback(TimerHandle_t xTimer) {    
     (void)xTimer;
-    HC_SR04_Trigger(&us_lidar);
+    HC_SR04_Trigger(&sensor_lidar_rear);
 }
 
 void Tasks_Create(void) {
@@ -220,7 +220,7 @@ void vHC_SR04_Task(void *argument) {
             }
         } else {
             snprintf(msg.text, sizeof(msg.text), "HC-SR04: Timeout    ");
-            HC_SR04_Reset(&us_lidar);
+            HC_SR04_Reset(&sensor_lidar_rear);
         }
 
         xQueueOverwrite(ActuatorQueueHandle, &is_in_trigger_zone);
@@ -245,7 +245,7 @@ void vActuatorTask(void *argument) {
 
                 if (current_state) {
                     GPIO_SetPin(GPIOB, 5);
-                    snprintf(t.text, sizeof(t.text), "Engine BRRR               ");
+                    snprintf(t.text, sizeof(t.text), "Engine ARGHHH KHH               ");
                 } else {
                     GPIO_ResetPin(GPIOB, 5);
                     snprintf(t.text, sizeof(t.text), "                    ");

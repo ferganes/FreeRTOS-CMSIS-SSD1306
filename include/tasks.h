@@ -17,7 +17,7 @@ extern QueueHandle_t I2C_ErrorQueueHandle;
 extern TaskHandle_t SysInfoTaskHandle;
 
 // Экземпляр датчика из main.c
-extern HC_SR04_t us_lidar;
+extern HC_SR04_t sensor_lidar_rear;
 
 typedef struct {
     uint8_t x;          // Позиция по горизонтали (0..127)
