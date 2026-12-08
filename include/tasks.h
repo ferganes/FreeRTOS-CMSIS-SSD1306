@@ -1,38 +1,87 @@
+/**
+ * @file    tasks.h
+ * @brief   Заголовочный файл модуля задач и объектов синхронизации FreeRTOS.
+ * @details Содержит объявления дескрипторов задач (TaskHandle_t), очередей сообщений (QueueHandle_t),
+ *          структуру передачи текстовых данных на OLED-дисплей и прототипы функций задач.
+ */
+
 #ifndef TASKS_H
 #define TASKS_H
+
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
 
+/** @defgroup FreeRTOS_Handles Дескрипторы задач и очередей
+ * @{
+ */
+extern TaskHandle_t HeartBeatHandle;         /**< Дескриптор задачи индикации состояния системы и ошибок I2C */
+extern TaskHandle_t DisplayUpdateTaskHandle; /**< Дескриптор задачи обновления OLED-дисплея SSD1306 */
+extern TaskHandle_t HC_SR04_TaskHandle;      /**< Дескриптор задачи обработки данных ультразвукового дальномера */
+extern TaskHandle_t SysInfoTaskHandle;       /**< Дескриптор задачи вывода системных частот МК на дисплей */
 
-extern TaskHandle_t HeartBeatHandle;
-extern TaskHandle_t DisplayUpdateTaskHandle;
+extern QueueHandle_t DisplayQueueHandle;     /**< Очередь текстовых сообщений для отрисовки на дисплее */
+extern QueueHandle_t I2C_ErrorQueueHandle;   /**< Очередь кодов ошибок шины I2C для индикации в HeartBeatTask */
+/** @} */
 
-extern TaskHandle_t HC_SR04_TaskHandle;
-
-extern QueueHandle_t DisplayQueueHandle;
-extern QueueHandle_t I2C_ErrorQueueHandle;
-
-// вывод частоты МК на дисплей
-extern TaskHandle_t SysInfoTaskHandle;
-
+/**
+ * @brief Структура сообщения для вывода строки текста на экран SSD1306.
+ */
 typedef struct {
-    uint8_t x;          // Позиция по горизонтали (0..127)
-    uint8_t page;       // Номер строки дисплея (0..7)
-    char text[21];      // Буфер текста (21 символ + '\0' для ширины 128px при шрифте 6px)
+    uint8_t x;          /**< Начальная координата по горизонтали в пикселях (0..127) */
+    uint8_t page;       /**< Номер страницы (строки) дисплея по вертикали (0..7, по 8 пикселей каждая) */
+    char text[21];      /**< Буфер ASCII-строки (до 20 символов + нуль-терминатор для ширины 128px при шрифте 6px) */
 } display_msg_t;
 
-
+/**
+ * @brief  Создает все очереди, мьютексы и задачи приложения в среде FreeRTOS.
+ * @note   Вызывается один раз на этапе инициализации системы до запуска планировщика @c vTaskStartScheduler().
+ */
 void Tasks_Create(void);
+
+/**
+ * @brief  Задача световой индикации работы МК и диагностики ошибок шины I2C.
+ * @details В штатном режиме формирует короткие вспышки светодиодом раз в 2 секунды.
+ *          При возникновении ошибки I2C отмаргивает ее числовой код сериями импульсов.
+ * 
+ * @param[in] argument Неиспользуемый параметр задачи FreeRTOS.
+ */
 void vHeartBeatTask(void *argument);
+
+/**
+ * @brief  Задача обновления кадрового буфера и вывода изображения на дисплей SSD1306.
+ * @details Вычитывает все накопившиеся сообщения из @ref DisplayQueueHandle, обновляет буфер
+ *          и отправляет его по I2C под защитой мьютекса. При сбое шины запускает процедуру
+ *          аппаратного восстановления I2C и переинициализации дисплея.
+ * 
+ * @param[in] argument Неиспользуемый параметр задачи FreeRTOS.
+ */
 void vDisplayUpdateTask(void *argument);
 
+/**
+ * @brief  Событийно-ориентированная задача опроса и фильтрации показаний дальномера HC-SR04.
+ * @details Запускает программный таймер периодического триггера датчика, принимает длительность
+ *          импульса Echo из очереди, фильтрует дистанцию медианным фильтром, управляет
+ *          исполнительным механизмом при попадании в целевую зону и отправляет статус на дисплей.
+ * 
+ * @param[in] argument Неиспользуемый параметр задачи FreeRTOS.
+ */
 void vHC_SR04_Task(void *argument);
 
+/**
+ * @brief  Задача управления исполнительным механизмом (нагрузкой на выводе PB5).
+ * @details Ожидает команды изменения состояния из очереди и включает/выключает нагрузку,
+ *          дублируя текущий статус («ENGINE ON») на экран.
+ * 
+ * @param[in] argument Неиспользуемый параметр задачи FreeRTOS.
+ */
 void vActuatorTask(void *argument);
 
-// вывод частоты МК на дисплей
+/**
+ * @brief  Задача периодического вывода тактовых частот ядра (SYSCLK) и шины APB1 на дисплей.
+ * 
+ * @param[in] argument Неиспользуемый параметр задачи FreeRTOS.
+ */
 void vSysInfoTask(void *argument);
 
-
-#endif
+#endif /* TASKS_H */

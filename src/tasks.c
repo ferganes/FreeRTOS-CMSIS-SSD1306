@@ -1,3 +1,10 @@
+/**
+ * @file    tasks.c
+ * @brief   Реализация прикладных задач FreeRTOS, фильтрации данных дальномера и логики управления.
+ * @details Организует многозадачное взаимодействие между ультразвуковым датчиком HC-SR04,
+ *          OLED-дисплеем SSD1306 (по шине I2C1), исполнительным механизмом и светодиодной индикацией.
+ */
+
 #include <stdio.h>  
 #include <stdint.h>
 #include <stdbool.h>
@@ -16,30 +23,49 @@
 #include "ssd1306.h"
 #include "board.h"
 
-#define MEDIAN_WINDOW_SIZE          5U      // Размер окна медианного фильтра (количество выборок для сглаживания выбросов)
-#define HC_SR04_TRIGGER_PERIOD_MS   75U     // Период опроса датчика в мс (по даташиту >= 60 мс для затухания паразитных эхо-сигналов)
-#define HC_SR04_ECHO_TIMEOUT_MS     100U    // Таймаут ожидания ответного импульса Echo в мс (защита от зависания при обрыве или потере сигнала)
-#define HC_SR04_MIN_DIST_MM         20U     // Минимальная измеряемая дистанция в мм (нижняя граница мертвой зоны датчика — 2 см)
-#define HC_SR04_MAX_DIST_MM         4000U   // Максимальная измеряемая дистанция в мм (верхняя паспортная граница датчика — 4 м)
-#define SOUND_SPEED_DIVISOR         58U     // Делитель для перевода времени импульса (мкс) в сантиметры (~29.1 мкс/см * 2 пути туда-обратно)
-#define CM_TO_MM_MULTIPLIER         10U     // Множитель для перевода сантиметров в миллиметры (сохраняет точность при целочисленном делении)
-#define TRIGGER_ZONE_MIN_MM         350U    // Нижняя граница диапазона измеряемого расстояния (мм)
-#define TRIGGER_ZONE_MAX_MM         600U    // Верхняя граница зоны диапазона измеряемого расстояния (мм)
+/** @defgroup HC_SR04_Config Параметры измерения и фильтрации дальномера
+ * @{
+ */
+#define MEDIAN_WINDOW_SIZE          5U      /**< Размер окна медианного фильтра (нечетное число выборок для подавления выбросов) */
+#define HC_SR04_TRIGGER_PERIOD_MS   75U     /**< Период запуска измерений (мс). По даташиту >= 60 мс для затухания эхо-сигналов */
+#define HC_SR04_ECHO_TIMEOUT_MS     100U    /**< Таймаут ожидания импульса Echo (мс) для защиты от зависания при обрыве линии */
+#define HC_SR04_MIN_DIST_MM         20U     /**< Нижняя граница измеряемой дистанции (мм) — мертвая зона датчика (2 см) */
+#define HC_SR04_MAX_DIST_MM         4000U   /**< Верхняя граница измеряемой дистанции (мм) — паспортный предел датчика (4 м) */
+#define SOUND_SPEED_DIVISOR         58U     /**< Делитель для перевода длительности импульса (мкс) в сантиметры (~29.1 мкс/см * 2) */
+#define CM_TO_MM_MULTIPLIER         10U     /**< Множитель перевода сантиметров в миллиметры при целочисленном расчете */
+#define TRIGGER_ZONE_MIN_MM         350U    /**< Нижняя граница зоны срабатывания исполнительного механизма (мм) */
+#define TRIGGER_ZONE_MAX_MM         600U    /**< Верхняя граница зоны срабатывания исполнительного механизма (мм) */
+/** @} */
 
-TaskHandle_t HeartBeatHandle         = NULL;
-TaskHandle_t DisplayUpdateTaskHandle = NULL;
-QueueHandle_t DisplayQueueHandle     = NULL;
-QueueHandle_t I2C_ErrorQueueHandle   = NULL;
-TaskHandle_t HC_SR04_TaskHandle      = NULL;
-QueueHandle_t EchoQueueHandle        = NULL;
-TaskHandle_t SysInfoTaskHandle       = NULL;
-TaskHandle_t ActuatorTaskHandle      = NULL;
-QueueHandle_t ActuatorQueueHandle    = NULL;
+/** @defgroup Tasks_Global_Objects Глобальные дескрипторы объектов ядра FreeRTOS
+ * @{
+ */
+TaskHandle_t HeartBeatHandle         = NULL; /**< Дескриптор задачи индикации */
+TaskHandle_t DisplayUpdateTaskHandle = NULL; /**< Дескриптор задачи дисплея */
+QueueHandle_t DisplayQueueHandle     = NULL; /**< Очередь строк для дисплея (глубина 5) */
+QueueHandle_t I2C_ErrorQueueHandle   = NULL; /**< Очередь последнего кода ошибки I2C (глубина 1, перезаписываемая) */
+TaskHandle_t HC_SR04_TaskHandle      = NULL; /**< Дескриптор задачи дальномера */
+QueueHandle_t EchoQueueHandle        = NULL; /**< Очередь длительности импульса Echo из ISR (глубина 1) */
+TaskHandle_t SysInfoTaskHandle       = NULL; /**< Дескриптор задачи системной информации */
+TaskHandle_t ActuatorTaskHandle      = NULL; /**< Дескриптор задачи исполнительного механизма */
+QueueHandle_t ActuatorQueueHandle    = NULL; /**< Очередь целевого состояния исполнительного механизма (глубина 1) */
 
-SemaphoreHandle_t I2C1_MutexHandle   = NULL;
+SemaphoreHandle_t I2C1_MutexHandle   = NULL; /**< Мьютекс для монопольного доступа к шине I2C1 */
+/** @} */
 
+/** @brief Программный таймер FreeRTOS для периодической генерации импульсов Trig дальномера. */
 static TimerHandle_t TriggerTimerHandle = NULL;
 
+/**
+ * @brief  Скользящий медианный фильтр для устранения импульсных помех дальномера.
+ * @details Хранит кольцевой буфер последних @ref MEDIAN_WINDOW_SIZE измерений, сортирует копию
+ *          методом вставок и возвращает центральный элемент.
+ * 
+ * @param[in] new_val Новое измеренное значение дистанции (в миллиметрах).
+ * @param[in] reset   Если @c true — сбрасывает накопленную историю буфера (при выходе за пределы диапазона или таймауте).
+ * 
+ * @return Отфильтрованное значение дистанции (в миллиметрах) или @c 0 при сбросе.
+ */
 static uint32_t MedianFilter(uint32_t new_val, bool reset){
 
     static uint32_t buf[MEDIAN_WINDOW_SIZE] = {0};
@@ -53,7 +79,6 @@ static uint32_t MedianFilter(uint32_t new_val, bool reset){
     }
 
     buf[idx] = new_val;
-
     idx = (idx + 1U) % MEDIAN_WINDOW_SIZE;
 
     if (count < MEDIAN_WINDOW_SIZE) {
@@ -66,6 +91,7 @@ static uint32_t MedianFilter(uint32_t new_val, bool reset){
         sorted[i] = buf[i];
     }
 
+    /* Сортировка вставками (оптимальна для малых массивов) */
     for (uint8_t i = 1; i < count; i++) {
         uint32_t key = sorted[i];
         int8_t j = i - 1;
@@ -79,6 +105,17 @@ static uint32_t MedianFilter(uint32_t new_val, bool reset){
     return sorted[count / 2U];
 }
 
+/**
+ * @brief  Преобразует длительность импульса Echo в расстояние, фильтрует и проверяет попадание в зону срабатывания.
+ * @details Формирует текстовую строку для отображения на OLED-дисплее в структуре @p msg.
+ *          При выходе значения за допустимый диапазон сбрасывает медианный фильтр.
+ * 
+ * @param[in]  echo_duration_mcs Длительность импульса Echo (в мкс) или маркер @c HC_SR04_EVENT_OUT_OF_RANGE.
+ * @param[out] msg               Указатель на структуру сообщения дисплея для записи отформатированной строки.
+ * 
+ * @return @c true, если отфильтрованное расстояние находится строго внутри интервала
+ *         (@ref TRIGGER_ZONE_MIN_MM, @ref TRIGGER_ZONE_MAX_MM); иначе @c false.
+ */
 static bool EvaluateDistance(uint32_t echo_duration_mcs, display_msg_t *msg) {
 
     if (echo_duration_mcs == HC_SR04_EVENT_OUT_OF_RANGE) {
@@ -98,16 +135,26 @@ static bool EvaluateDistance(uint32_t echo_duration_mcs, display_msg_t *msg) {
     uint32_t filtered_mm = MedianFilter(dist_mm, false);
     snprintf(msg->text, sizeof(msg->text), "Dist: %4lu mm       ", filtered_mm);
 
-    return (filtered_mm > TRIGGER_ZONE_MIN_MM) && (filtered_mm < TRIGGER_ZONE_MAX_MM); // false or true
+    return (filtered_mm > TRIGGER_ZONE_MIN_MM) && (filtered_mm < TRIGGER_ZONE_MAX_MM);
 }
 
-
+/**
+ * @brief  Функция обратного вызова программного таймера FreeRTOS для запуска замера дальномера.
+ * @param[in] xTimer Дескриптор сработавшего таймера (не используется).
+ */
 static void TriggerTimerCallback(TimerHandle_t xTimer) {    
     (void)xTimer;
     HC_SR04_Trigger(&sensor_lidar_rear);
 }
 
-// Колбэк драйвера HC-SR04, вызывается из прерывания TIM2
+/**
+ * @brief  Колбэк драйвера HC-SR04, вызываемый из обработчика прерывания захвата таймера (TIM2).
+ * @details Передает измеренную длительность импульса в задачу @ref vHC_SR04_Task через очередь
+ *          с перезаписью последнего значения (@c xQueueOverwriteFromISR).
+ * 
+ * @param[in] dev       Указатель на экземпляр структуры датчика (не используется).
+ * @param[in] pulse_mcs Измеренная длительность высокого уровня сигнала Echo в микросекундах.
+ */
 void HC_SR04_MeasureCallback(HC_SR04_t *dev, uint32_t pulse_mcs){
 
     (void)dev;
@@ -123,13 +170,14 @@ void HC_SR04_MeasureCallback(HC_SR04_t *dev, uint32_t pulse_mcs){
 
 void Tasks_Create(void) {
 
-    // Очереди и мьютексы
+    /* Создание очередей и мьютексов */
     DisplayQueueHandle   = xQueueCreate(5, sizeof(display_msg_t));
     I2C_ErrorQueueHandle = xQueueCreate(1, sizeof(i2c_status_t));
     ActuatorQueueHandle  = xQueueCreate(1, sizeof(bool));
     EchoQueueHandle      = xQueueCreate(1, sizeof(uint32_t));
     I2C1_MutexHandle     = xSemaphoreCreateMutex();
 
+    /* Создание задач приложения с распределением приоритетов */
     xTaskCreate(vHeartBeatTask, "HeartBeatTask", 128, NULL,
                 tskIDLE_PRIORITY + 1, &HeartBeatHandle);
 
@@ -146,21 +194,22 @@ void Tasks_Create(void) {
                 tskIDLE_PRIORITY + 1, &SysInfoTaskHandle);
 }
 
-// Таска HeartBeat паттерна контроля работы МК и состояния шины I2C
 void vHeartBeatTask(void *argument) {
     (void)argument;
     i2c_status_t error_code = I2C_OK;
     i2c_status_t last_error = I2C_OK;
 
-    // Выключаем встроенный светодиод PC13
+    /* Гасим встроенный светодиод PC13 при старте */
     Board_Led_Off();
 
     while (1) {
+        /* Неблокирующее чтение актуального статуса шины I2C */
         if (xQueueReceive(I2C_ErrorQueueHandle, &error_code, 0) == pdPASS) {
             last_error = error_code;
         }
         
         if (last_error > I2C_OK && last_error < I2C_ERR_MAX_ERR_NUM) {
+            /* Режим индикации ошибки: число вспышек соответствует коду ошибки i2c_status_t */
             for (uint8_t i = 0; i < last_error; i++) {
                 Board_Led_On();
                 vTaskDelay(pdMS_TO_TICKS(200));
@@ -169,6 +218,7 @@ void vHeartBeatTask(void *argument) {
             }
             vTaskDelay(pdMS_TO_TICKS(3000));
         } else {            
+            /* Штатный режим HeartBeat: короткая вспышка 10 мс каждые 2 секунды */
             Board_Led_On();  
             vTaskDelay(pdMS_TO_TICKS(10));  
             Board_Led_Off();   
@@ -177,24 +227,25 @@ void vHeartBeatTask(void *argument) {
     }     
 }
 
-// Таска обновления дисплея с автоматическим аппаратным восстановлением шины
 void vDisplayUpdateTask(void *argument) {
     (void)argument;
     display_msg_t msg;
     
     while (1) {   
 
+        /* Ожидаем поступления хотя бы одного сообщения на отрисовку */
         if (xQueueReceive(DisplayQueueHandle, &msg, portMAX_DELAY) == pdPASS) {
 
             xSemaphoreTake(I2C1_MutexHandle, portMAX_DELAY);
 
+            /* Пакетная обработка: забираем все накопившиеся сообщения из очереди за один цикл I2C */
             do {
                 FrameBuffer_WriteString(FrameBuffer_GetBuffer(), msg.text, msg.x, msg.page);
             } while (xQueueReceive(DisplayQueueHandle, &msg, 0) == pdPASS);
 
             i2c_status_t status = SSD1306_Update();
 
-            // Если что-то не так на шине, переинициализация шины и дисплея
+            /* При ошибке обмена по I2C выполняем программно-аппаратный сброс шины и дисплея */
             if (status != I2C_OK) {   
 
                 xQueueOverwrite(I2C_ErrorQueueHandle, &status);  
@@ -206,6 +257,7 @@ void vDisplayUpdateTask(void *argument) {
                 continue;        
 
             } else {
+                /* Сбрасываем код ошибки при успешной отправке кадра */
                 i2c_status_t clear_err = I2C_OK;
                 xQueueOverwrite(I2C_ErrorQueueHandle, &clear_err); 
             }
@@ -215,7 +267,6 @@ void vDisplayUpdateTask(void *argument) {
     }
 }
 
-// Event-driven таска опроса ультразвукового дальномера HC-SR04 (PA0 -> Trig, PA1 -> Echo)
 void vHC_SR04_Task(void *argument) {
 
     (void)argument;
@@ -225,6 +276,7 @@ void vHC_SR04_Task(void *argument) {
 
     bool last_trigger_state = false;
 
+    /* Инициализация и запуск периодического таймера опроса дальномера */
     TriggerTimerHandle = xTimerCreate("TrigTmr", pdMS_TO_TICKS(HC_SR04_TRIGGER_PERIOD_MS), pdTRUE, NULL, TriggerTimerCallback);
     configASSERT(TriggerTimerHandle != NULL);
     xTimerStart(TriggerTimerHandle, 0);
@@ -233,14 +285,17 @@ void vHC_SR04_Task(void *argument) {
 
         bool is_in_trigger_zone = false;
 
+        /* Ожидаем результат захвата импульса из прерывания TIM2 */
         if (xQueueReceive(EchoQueueHandle, &echo_duration_mcs, pdMS_TO_TICKS(HC_SR04_ECHO_TIMEOUT_MS)) == pdPASS) {
             is_in_trigger_zone = EvaluateDistance(echo_duration_mcs, &msg);
         } else {
+            /* При таймауте сбрасываем фильтр и переводим конечный автомат датчика в исходное состояние */
             snprintf(msg.text, sizeof(msg.text), "HC-SR04: Timeout    ");
             MedianFilter(0, true);
             HC_SR04_Reset(&sensor_lidar_rear);
         }
 
+        /* Уведомляем задачу исполнительного механизма только при изменении состояния (по фронту/спаду) */
         if (is_in_trigger_zone != last_trigger_state) {
             last_trigger_state = is_in_trigger_zone;
             xQueueOverwrite(ActuatorQueueHandle, &is_in_trigger_zone);
@@ -250,7 +305,6 @@ void vHC_SR04_Task(void *argument) {
     }    
 }
 
-// Таска управления исполнительным механизмом на PB5
 void vActuatorTask(void *argument) {
 
     (void)argument;
@@ -260,6 +314,7 @@ void vActuatorTask(void *argument) {
     bool target_state = false;
     bool current_state = false;
 
+    /* Безопасное исходное состояние при запуске — нагрузка выключена */
     Board_Actuator_Off();
 
     while (1) {
@@ -272,7 +327,7 @@ void vActuatorTask(void *argument) {
 
                 if (current_state) {
                     Board_Actuator_On();
-                    snprintf(t.text, sizeof(t.text), "ENGINE ON             ");
+                    snprintf(t.text, sizeof(t.text), "ENGINE BRRR             ");
                 } else {
                     Board_Actuator_Off();
                     snprintf(t.text, sizeof(t.text), "                    ");
@@ -283,7 +338,6 @@ void vActuatorTask(void *argument) {
     }
 }
 
-// Выводит частоту системы и шины на дисплей
 void vSysInfoTask(void *argument) {
 
     (void)argument;
