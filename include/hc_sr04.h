@@ -49,6 +49,7 @@ typedef struct {
     uint32_t last_measurement;          ///< Длительность последнего измеренного импульса Echo в мкс (или HC_SR04_EVENT_OUT_OF_RANGE)
     volatile bool waiting_falling;      ///< Состояние автомата захвата: false — ожидание переднего фронта, true — заднего
     uint16_t rising_edge;               ///< Метка времени (значение CNT) при фиксации переднего фронта импульса Echo
+    void *user_ctx;
 } HC_SR04_t;
 
 /**

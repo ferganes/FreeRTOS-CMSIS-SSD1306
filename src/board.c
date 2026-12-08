@@ -27,7 +27,7 @@ static const HC_SR04_Config_t sensor_lidar_rear_cfg = {
 /**
  * @brief Рабочая структура состояния заднего датчика расстояния.
  */
-HC_SR04_t sensor_lidar_rear;
+HC_SR04_t front_lidar_sensor;
 
 /**
  * @brief Обработчик прерывания таймера TIM2.
@@ -35,7 +35,7 @@ HC_SR04_t sensor_lidar_rear;
  * Передает управление драйверу HC-SR04 для фиксации фронтов сигнала Echo.
  */
 void TIM2_IRQHandler(void) {
-    HC_SR04_IRQHandler(&sensor_lidar_rear);
+    HC_SR04_IRQHandler(&front_lidar_sensor);
     /* Зарезервировано для подключения дополнительных датчиков на другие каналы TIM2:
      * HC_SR04_IRQHandler(&sensor_left);
      * HC_SR04_IRQHandler(&sensor_right);
@@ -78,7 +78,7 @@ void Board_Peripheral_Init(void) {
     SSD1306_Init();
 
     /* Инициализация драйвера и таймера для заднего датчика HC-SR04 */
-    HC_SR04_Init(&sensor_lidar_rear, &sensor_lidar_rear_cfg);
+    HC_SR04_Init(&front_lidar_sensor, &sensor_lidar_rear_cfg);
 }
 
 void Board_Display_And_I2Cx_Recover(void) {

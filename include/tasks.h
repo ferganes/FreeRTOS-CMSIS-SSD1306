@@ -19,7 +19,6 @@ extern TaskHandle_t HeartBeatHandle;         /**< Дескриптор зада�
 extern TaskHandle_t DisplayUpdateTaskHandle; /**< Дескриптор задачи обновления OLED-дисплея SSD1306 */
 extern TaskHandle_t HC_SR04_TaskHandle;      /**< Дескриптор задачи обработки данных ультразвукового дальномера */
 extern TaskHandle_t SysInfoTaskHandle;       /**< Дескриптор задачи вывода системных частот МК на дисплей */
-
 extern QueueHandle_t DisplayQueueHandle;     /**< Очередь текстовых сообщений для отрисовки на дисплее */
 extern QueueHandle_t I2C_ErrorQueueHandle;   /**< Очередь кодов ошибок шины I2C для индикации в HeartBeatTask */
 /** @} */

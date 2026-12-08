@@ -45,7 +45,6 @@ TaskHandle_t DisplayUpdateTaskHandle = NULL; /**< Дескриптор зада�
 QueueHandle_t DisplayQueueHandle     = NULL; /**< Очередь строк для дисплея (глубина 5) */
 QueueHandle_t I2C_ErrorQueueHandle   = NULL; /**< Очередь последнего кода ошибки I2C (глубина 1, перезаписываемая) */
 TaskHandle_t HC_SR04_TaskHandle      = NULL; /**< Дескриптор задачи дальномера */
-QueueHandle_t EchoQueueHandle        = NULL; /**< Очередь длительности импульса Echo из ISR (глубина 1) */
 TaskHandle_t SysInfoTaskHandle       = NULL; /**< Дескриптор задачи системной информации */
 TaskHandle_t ActuatorTaskHandle      = NULL; /**< Дескриптор задачи исполнительного механизма */
 QueueHandle_t ActuatorQueueHandle    = NULL; /**< Очередь целевого состояния исполнительного механизма (глубина 1) */
@@ -53,8 +52,28 @@ QueueHandle_t ActuatorQueueHandle    = NULL; /**< Очередь целевог�
 SemaphoreHandle_t I2C1_MutexHandle   = NULL; /**< Мьютекс для монопольного доступа к шине I2C1 */
 /** @} */
 
-/** @brief Программный таймер FreeRTOS для периодической генерации импульсов Trig дальномера. */
-static TimerHandle_t TriggerTimerHandle = NULL;
+
+typedef struct {
+    uint32_t buf[MEDIAN_WINDOW_SIZE];
+    uint8_t idx;
+    uint8_t count;
+} Median_Filter_t;
+
+typedef struct {
+    HC_SR04_t *dev;
+    QueueHandle_t QueueHandle;
+    Median_Filter_t MedianFilter; 
+    uint8_t x; // номер колонки
+    uint8_t page;  // номер строки
+    const char *dev_label;
+} HC_SR04_ctx_t;
+
+static HC_SR04_ctx_t Front_HC_SR04_ctx = {
+    .dev = &front_lidar_sensor,
+    .x = 0,
+    .page = 2,
+    .dev_label = "Front",
+};
 
 /**
  * @brief  Скользящий медианный фильтр для устранения импульсных помех дальномера.
@@ -66,33 +85,32 @@ static TimerHandle_t TriggerTimerHandle = NULL;
  * 
  * @return Отфильтрованное значение дистанции (в миллиметрах) или @c 0 при сбросе.
  */
-static uint32_t MedianFilter(uint32_t new_val, bool reset){
+static uint32_t MedianFilter(uint32_t new_val, bool reset, Median_Filter_t *filter) {
 
-    static uint32_t buf[MEDIAN_WINDOW_SIZE] = {0};
-    static uint8_t idx = 0;
-    static uint8_t count = 0;
+    if (filter == NULL) return 0;
 
     if (reset) {
-        idx = 0;
-        count = 0;
+        filter->idx = 0;
+        filter->count = 0;
         return 0;
     }
 
-    buf[idx] = new_val;
-    idx = (idx + 1U) % MEDIAN_WINDOW_SIZE;
+    filter->buf[filter->idx] = new_val;
 
-    if (count < MEDIAN_WINDOW_SIZE) {
-        count++;
+    filter->idx = (filter->idx + 1U) % MEDIAN_WINDOW_SIZE;
+
+    if (filter->count < MEDIAN_WINDOW_SIZE) {
+        filter->count++;
     }
 
     uint32_t sorted[MEDIAN_WINDOW_SIZE];
 
-    for (uint8_t i = 0; i < count; i++) {
-        sorted[i] = buf[i];
+    for (uint8_t i = 0; i < filter->count; i++) {
+        sorted[i] = filter->buf[i];
     }
 
     /* Сортировка вставками (оптимальна для малых массивов) */
-    for (uint8_t i = 1; i < count; i++) {
+    for (uint8_t i = 1; i < filter->count; i++) {
         uint32_t key = sorted[i];
         int8_t j = i - 1;
         while (j >= 0 && sorted[j] > key) {
@@ -102,7 +120,7 @@ static uint32_t MedianFilter(uint32_t new_val, bool reset){
         sorted[j + 1] = key;
     }
 
-    return sorted[count / 2U];
+    return sorted[filter->count / 2U];
 }
 
 /**
@@ -116,24 +134,26 @@ static uint32_t MedianFilter(uint32_t new_val, bool reset){
  * @return @c true, если отфильтрованное расстояние находится строго внутри интервала
  *         (@ref TRIGGER_ZONE_MIN_MM, @ref TRIGGER_ZONE_MAX_MM); иначе @c false.
  */
-static bool EvaluateDistance(uint32_t echo_duration_mcs, display_msg_t *msg) {
+static bool EvaluateDistance(uint32_t echo_duration_mcs, display_msg_t *msg, HC_SR04_ctx_t *ctx) {
+
+    if (msg == NULL || ctx == NULL) return false;
 
     if (echo_duration_mcs == HC_SR04_EVENT_OUT_OF_RANGE) {
-        snprintf(msg->text, sizeof(msg->text), "Dist: Out of range  ");
-        MedianFilter(0, true);
+        snprintf(msg->text, sizeof(msg->text), "%-5s: Out of range ", ctx->dev_label);
+        MedianFilter(0, true, &ctx->MedianFilter);
         return false;
     }
 
     uint32_t dist_mm = (echo_duration_mcs * CM_TO_MM_MULTIPLIER) / SOUND_SPEED_DIVISOR;
 
     if (dist_mm < HC_SR04_MIN_DIST_MM || dist_mm > HC_SR04_MAX_DIST_MM) {
-        snprintf(msg->text, sizeof(msg->text), "Dist: Out of range  ");
-        MedianFilter(0, true);
+        snprintf(msg->text, sizeof(msg->text), "%-5s: Out of range ", ctx->dev_label);
+        MedianFilter(0, true, &ctx->MedianFilter);
         return false;
     }
 
-    uint32_t filtered_mm = MedianFilter(dist_mm, false);
-    snprintf(msg->text, sizeof(msg->text), "Dist: %4lu mm       ", filtered_mm);
+    uint32_t filtered_mm = MedianFilter(dist_mm, false, &ctx->MedianFilter);
+    snprintf(msg->text, sizeof(msg->text), "%-5s: %4lu mm      ", ctx->dev_label, filtered_mm);
 
     return (filtered_mm > TRIGGER_ZONE_MIN_MM) && (filtered_mm < TRIGGER_ZONE_MAX_MM);
 }
@@ -142,9 +162,12 @@ static bool EvaluateDistance(uint32_t echo_duration_mcs, display_msg_t *msg) {
  * @brief  Функция обратного вызова программного таймера FreeRTOS для запуска замера дальномера.
  * @param[in] xTimer Дескриптор сработавшего таймера (не используется).
  */
-static void TriggerTimerCallback(TimerHandle_t xTimer) {    
-    (void)xTimer;
-    HC_SR04_Trigger(&sensor_lidar_rear);
+static void TriggerTimerCallback(TimerHandle_t xTimer) {   
+    
+    if (xTimer == NULL) return;
+    HC_SR04_t *dev = pvTimerGetTimerID(xTimer);
+    if (dev == NULL) return;
+    HC_SR04_Trigger(dev);
 }
 
 /**
@@ -157,14 +180,12 @@ static void TriggerTimerCallback(TimerHandle_t xTimer) {
  */
 void HC_SR04_MeasureCallback(HC_SR04_t *dev, uint32_t pulse_mcs){
 
-    (void)dev;
+    if (dev == NULL || dev->user_ctx == NULL) return;
     
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    QueueHandle_t queue = dev->user_ctx;
 
-    if (EchoQueueHandle != NULL) {
-        xQueueOverwriteFromISR(EchoQueueHandle, &pulse_mcs, &xHigherPriorityTaskWoken);
-    }
-
+    xQueueOverwriteFromISR(queue, &pulse_mcs, &xHigherPriorityTaskWoken);
     portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
 
@@ -173,8 +194,9 @@ void Tasks_Create(void) {
     /* Создание очередей и мьютексов */
     DisplayQueueHandle   = xQueueCreate(5, sizeof(display_msg_t));
     I2C_ErrorQueueHandle = xQueueCreate(1, sizeof(i2c_status_t));
-    ActuatorQueueHandle  = xQueueCreate(1, sizeof(bool));
-    EchoQueueHandle      = xQueueCreate(1, sizeof(uint32_t));
+    ActuatorQueueHandle  = xQueueCreate(1, sizeof(bool));    
+    Front_HC_SR04_ctx.QueueHandle = xQueueCreate(1, sizeof(uint32_t));
+
     I2C1_MutexHandle     = xSemaphoreCreateMutex();
 
     /* Создание задач приложения с распределением приоритетов */
@@ -184,7 +206,7 @@ void Tasks_Create(void) {
     xTaskCreate(vDisplayUpdateTask, "DisplayUpdateTask", 256, NULL,
                 tskIDLE_PRIORITY + 1, &DisplayUpdateTaskHandle);
     
-    xTaskCreate(vHC_SR04_Task, "FrontLidar", 512, NULL,
+    xTaskCreate(vHC_SR04_Task, "FrontLidar", 512, &Front_HC_SR04_ctx,
                 tskIDLE_PRIORITY + 2, &HC_SR04_TaskHandle);
 
     xTaskCreate(vActuatorTask, "ActuatorTask", 128, NULL,
@@ -269,30 +291,39 @@ void vDisplayUpdateTask(void *argument) {
 
 void vHC_SR04_Task(void *argument) {
 
-    (void)argument;
+    HC_SR04_ctx_t *ctx = (HC_SR04_ctx_t *)argument;
 
-    display_msg_t msg = { .x = 0, .page = 2 };
+    configASSERT(ctx != NULL);
+    configASSERT(ctx->dev != NULL);
+    configASSERT(ctx->QueueHandle != NULL);
+
+    ctx->dev->user_ctx = ctx->QueueHandle;
+
+    display_msg_t msg = { .x = ctx->x, .page = ctx->page };
     uint32_t echo_duration_mcs = 0;
 
     bool last_trigger_state = false;
 
     /* Инициализация и запуск периодического таймера опроса дальномера */
-    TriggerTimerHandle = xTimerCreate("TrigTmr", pdMS_TO_TICKS(HC_SR04_TRIGGER_PERIOD_MS), pdTRUE, NULL, TriggerTimerCallback);
-    configASSERT(TriggerTimerHandle != NULL);
-    xTimerStart(TriggerTimerHandle, 0);
+    TimerHandle_t trig_timer = xTimerCreate("TrigTmr", pdMS_TO_TICKS(HC_SR04_TRIGGER_PERIOD_MS), pdTRUE, ctx->dev, TriggerTimerCallback);
+
+    configASSERT(trig_timer != NULL);
+    xTimerStart(trig_timer, 0);
 
     while (1) {
 
         bool is_in_trigger_zone = false;
 
         /* Ожидаем результат захвата импульса из прерывания TIM2 */
-        if (xQueueReceive(EchoQueueHandle, &echo_duration_mcs, pdMS_TO_TICKS(HC_SR04_ECHO_TIMEOUT_MS)) == pdPASS) {
-            is_in_trigger_zone = EvaluateDistance(echo_duration_mcs, &msg);
+        if (xQueueReceive(ctx->QueueHandle, &echo_duration_mcs, pdMS_TO_TICKS(HC_SR04_ECHO_TIMEOUT_MS)) == pdPASS) {
+
+            is_in_trigger_zone = EvaluateDistance(echo_duration_mcs, &msg, ctx);
+
         } else {
             /* При таймауте сбрасываем фильтр и переводим конечный автомат датчика в исходное состояние */
-            snprintf(msg.text, sizeof(msg.text), "HC-SR04: Timeout    ");
-            MedianFilter(0, true);
-            HC_SR04_Reset(&sensor_lidar_rear);
+            snprintf(msg.text, sizeof(msg.text), "%-5s: Timeout      ", ctx->dev_label);
+            MedianFilter(0, true, &ctx->MedianFilter);
+            HC_SR04_Reset(ctx->dev);
         }
 
         /* Уведомляем задачу исполнительного механизма только при изменении состояния (по фронту/спаду) */
@@ -327,7 +358,7 @@ void vActuatorTask(void *argument) {
 
                 if (current_state) {
                     Board_Actuator_On();
-                    snprintf(t.text, sizeof(t.text), "ENGINE ARGHHH             ");
+                    snprintf(t.text, sizeof(t.text), "ENGINE ON            ");
                 } else {
                     Board_Actuator_Off();
                     snprintf(t.text, sizeof(t.text), "                    ");
