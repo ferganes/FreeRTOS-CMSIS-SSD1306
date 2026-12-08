@@ -272,7 +272,7 @@ void vActuatorTask(void *argument) {
 
                 if (current_state) {
                     Board_Actuator_On();
-                    snprintf(t.text, sizeof(t.text), "Start               ");
+                    snprintf(t.text, sizeof(t.text), "ENGINE ON             ");
                 } else {
                     Board_Actuator_Off();
                     snprintf(t.text, sizeof(t.text), "                    ");
